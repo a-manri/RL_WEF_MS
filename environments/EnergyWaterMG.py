@@ -7,19 +7,55 @@ import torch
 from scipy.special import exp1
 
 class EnergyWaterMG:
-    def __init__(self, n_crops: int = 1):
+    def __init__(
+        self,
+        n_crops: int = 1,
+        tank_capacity_m3: float = Vt_max,
+        tank_minimum_m3: float = Vt_min,
+        initial_tank_m3: float | None = None,
+        initial_soc_kwh: float = SoE_max,
+        battery_capacity_kwh: float = SoE_max,
+        battery_minimum_kwh: float = SoE_min,
+        battery_maximum_power_kw: float = Pbat_max,
+        charging_efficiency: float = n_c,
+        discharging_efficiency: float = n_d,
+        aquifer_transmissivity: float = T,
+        aquifer_storage: float = S,
+        well_radius: float = r_wells,
+        initial_height_m: float = 50.0,
+        maximum_pump_flow_ls: float = Q_p_max,
+        maximum_irrigation_flow_ls: float = I_max,
+    ):
 
         # setting up the environment
         self.n_crops: int = n_crops
-        self.v_tanks_min: list[float] = [Vt_min] * n_crops
-        self.v_tanks_max: list[float] = [Vt_max] * n_crops
+        self.v_tanks_min: list[float] = [tank_minimum_m3] * n_crops
+        self.v_tanks_max: list[float] = [tank_capacity_m3] * n_crops
 
         # ss variables
-        self.v_tanks: np.ndarray[np.float32] = np.ones(n_crops) * (Vt_max + Vt_min) / 2
+        self.initial_tank_m3 = (
+            (tank_capacity_m3 + tank_minimum_m3) / 2
+            if initial_tank_m3 is None
+            else initial_tank_m3
+        )
+        self.initial_soc_kwh = float(
+            np.clip(initial_soc_kwh, battery_minimum_kwh, battery_capacity_kwh)
+        )
+        self.v_tanks: np.ndarray[np.float32] = np.ones(n_crops) * self.initial_tank_m3
         self.v_irrs: np.ndarray[np.float32] = np.zeros(n_crops)
-        self.h_0: np.ndarray[np.float32] = 50* np.ones(n_crops)  # initial height of the water in the tank (5 meters)
+        self.h_0: np.ndarray[np.float32] = initial_height_m * np.ones(n_crops)
         self.drawdowns: np.ndarray[np.float32] = np.zeros(n_crops)
-        self.soe: float = SoE_max
+        self.soe: float = self.initial_soc_kwh
+        self.soe_max = battery_capacity_kwh
+        self.soe_min = battery_minimum_kwh
+        self.pbat_max = battery_maximum_power_kw
+        self.charging_efficiency = charging_efficiency
+        self.discharging_efficiency = discharging_efficiency
+        self.aquifer_transmissivity = aquifer_transmissivity
+        self.aquifer_storage = aquifer_storage
+        self.well_radius = well_radius
+        self.maximum_pump_flow_ls = maximum_pump_flow_ls
+        self.maximum_irrigation_flow_ls = maximum_irrigation_flow_ls
         self.p_pumps: np.ndarray[np.float32] = np.zeros(n_crops)  # power of the pumps [kW]
 
         # drawdown relevant variables
@@ -46,8 +82,8 @@ class EnergyWaterMG:
 
         # unpacking the actions
         if isinstance(actions, np.ndarray):
-            q_ps = np.clip(actions[:self.n_crops], 0, Q_p_max)  # [l/s]
-            q_irrs = np.clip(actions[self.n_crops:], 0, I_max)  # [l/s]
+            q_ps = np.clip(actions[:self.n_crops], 0, self.maximum_pump_flow_ls)  # [l/s]
+            q_irrs = np.clip(actions[self.n_crops:], 0, self.maximum_irrigation_flow_ls)  # [l/s]
 
         else:
             q_ps = actions[:self.n_crops]  # [l/s]
@@ -59,11 +95,11 @@ class EnergyWaterMG:
             if abs(self.drawdowns[idx]) > 1.0:  # If the drawdown is too high, we cannot extract water
                 q_ps[idx] = 0.0
 
-            if self.v_tanks[idx] <= Vt_min:  # If the tank is empty, there is no irrigation
+            if self.v_tanks[idx] <= self.v_tanks_min[idx]:  # If the tank is empty, there is no irrigation
                 q_irrs[idx] = 0.0
 
-            if self.v_tanks[idx] + q_ps[idx]*600/1000 > Vt_max:  # If the tank is full, there is no pumping
-                q_ps[idx] = (Vt_max - self.v_tanks[idx])*1000/600
+            if self.v_tanks[idx] + q_ps[idx]*600/1000 > self.v_tanks_max[idx]:  # If the tank is full, there is no pumping
+                q_ps[idx] = (self.v_tanks_max[idx] - self.v_tanks[idx])*1000/600
 
             self.v_tanks[idx] = np.clip(v_tank + (q_ps[idx] - q_irrs[idx]) * 600 / 1000, self.v_tanks_min[idx],
                                         self.v_tanks_max[idx])
@@ -75,15 +111,34 @@ class EnergyWaterMG:
             #     q_irrs[idx] = volume_available*1000/600
             
             self.v_irrs[idx] = np.clip(self.v_irrs[idx] + q_irrs[idx] * 600 / 1000, 0, np.inf)
-            self.drawdowns[idx] = drawdown(self.k + 1, self.dQs[idx] / 1e3)
+            self.drawdowns[idx] = drawdown(
+                self.k + 1,
+                self.dQs[idx] / 1e3,
+                transmissivity=self.aquifer_transmissivity,
+                storage=self.aquifer_storage,
+                radius=self.well_radius,
+            )
             self.dQs[idx] = np.append(self.dQs[idx], q_ps[idx] - self.prev_Qps[idx])
             self.prev_Qps[idx] = q_ps[idx]
             self.prev_Qirrs[idx] = q_irrs[idx]
 
             self.p_pumps[idx] = get_p_q_p(q_ps[idx], self.h_0[idx] + self.drawdowns[idx])  # [kW]
-        p_bat, next_soe, self.e_residual = manage_batteries(self.soe, disturbances[0], disturbances[1], self.p_pumps)
-        delta_SoE = np.max([p_bat, 0]) * n_c * (dt / 3600) + np.min([p_bat, 0]) / n_d * (dt / 3600)  # [kWh]
-        self.soe = np.clip(self.soe + delta_SoE, SoE_min, SoE_max)
+        p_bat, next_soe, self.e_residual = manage_batteries(
+            self.soe,
+            disturbances[0],
+            disturbances[1],
+            self.p_pumps,
+            soe_max=self.soe_max,
+            soe_min=self.soe_min,
+            pbat_max=self.pbat_max,
+            charging_efficiency=self.charging_efficiency,
+            discharging_efficiency=self.discharging_efficiency,
+        )
+        delta_SoE = (
+            np.max([p_bat, 0]) * self.charging_efficiency * (dt / 3600)
+            + np.min([p_bat, 0]) / self.discharging_efficiency * (dt / 3600)
+        )  # [kWh]
+        self.soe = np.clip(self.soe + delta_SoE, self.soe_min, self.soe_max)
         assert np.isclose(self.soe, next_soe) 
 
         self.k += 1
@@ -113,8 +168,14 @@ class EnergyWaterMG:
         """ Start the model in a certain day of year
         Returns: tuple of (v_tanks, v_irrs, drawdowns, soe, k)"""
         self.k = 0
+        self.v_tanks = np.ones(self.n_crops) * self.initial_tank_m3
         self.v_irrs = np.zeros(self.n_crops)
+        self.drawdowns = np.zeros(self.n_crops)
+        self.soe = self.initial_soc_kwh
+        self.p_pumps = np.zeros(self.n_crops)
         self.prev_Qps = np.zeros(self.n_crops)
+        self.prev_Qirrs = np.zeros(self.n_crops)
+        self.e_residual = 0.0
         self.dQs = [np.array([0])] * self.n_crops
         return self.get_observation()
 
@@ -143,7 +204,13 @@ def map_action(policy_output: Union[torch.Tensor, np.ndarray]) -> np.ndarray[np.
     else:
         return policy_output
     
-def drawdown(k: int, dQ: Union[np.ndarray, list]):  # drawdown of the well
+def drawdown(
+    k: int,
+    dQ: Union[np.ndarray, list],
+    transmissivity: float = T,
+    storage: float = S,
+    radius: float = r_wells,
+):  # drawdown of the well
     """
     Computes the drawdown of the well according the theis equation
     :param k: time instant
@@ -154,9 +221,9 @@ def drawdown(k: int, dQ: Union[np.ndarray, list]):  # drawdown of the well
     if type(dQ) == list:
         dQ = np.array(dQ)
     l = np.arange(1, k + 1)
-    arg = (r_wells ** 2 * S) / (4 * T * (k - l + 1) * 600)
+    arg = (radius ** 2 * storage) / (4 * transmissivity * (k - l + 1) * 600)
     sum_ = np.dot(dQ, exp1(arg))
-    s_val = 1 / (4 * np.pi * T) * sum_
+    s_val = 1 / (4 * np.pi * transmissivity) * sum_
     return s_val
 
 def drawdown2(k: int, Q: Iterable):  # drawdown of the well

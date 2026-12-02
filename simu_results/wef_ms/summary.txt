@@ -1,0 +1,36 @@
+Simulation Case: RL_MPC
+  - Relative Yield: 98.81 %
+  - Water Usage: 470.00 m3
+  - Energy Deficit Proxy (not grid purchases): 379.80 kWh
+  - Energy Surplus Proxy: 31796.17 kWh
+  - Net Electrical Energy: 37083.87 kWh
+  - Reference Tracking Error: 4.77 %
+  - Water Requirement: 448.54 m3
+
+Simulation Case: RL_RL
+  - Relative Yield: 98.55 %
+  - Water Usage: 467.43 m3
+  - Energy Deficit Proxy (not grid purchases): 645.98 kWh
+  - Energy Surplus Proxy: 32062.83 kWh
+  - Net Electrical Energy: 37091.47 kWh
+  - Reference Tracking Error: 1.08 %
+  - Water Requirement: 471.53 m3
+
+Simulation Case: MPC_RL
+  - Relative Yield: 99.86 %
+  - Water Usage: 486.45 m3
+  - Energy Deficit Proxy (not grid purchases): 656.19 kWh
+  - Energy Surplus Proxy: 32054.48 kWh
+  - Net Electrical Energy: 37069.84 kWh
+  - Reference Tracking Error: 0.80 %
+  - Water Requirement: 488.74 m3
+
+Simulation Case: MPC_MPC
+  - Relative Yield: 99.65 %
+  - Water Usage: 495.72 m3
+  - Energy Deficit Proxy (not grid purchases): 370.20 kWh
+  - Energy Surplus Proxy: 31756.06 kWh
+  - Net Electrical Energy: 37047.63 kWh
+  - Reference Tracking Error: 4.67 %
+  - Water Requirement: 473.68 m3
+

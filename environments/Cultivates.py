@@ -19,7 +19,7 @@ class Cultivates:
         self.solar_radiation: float = 0.0
         self.precipitation: float = 0.0
         self.geological_parameters = geological_params
-        self.ET0: float = 0.0
+        self.ET0: float = np.nan
 
 
     def start(self, seed:int = None) -> tuple[dict[str, Any], int]:
@@ -38,19 +38,34 @@ class Cultivates:
         return self.get_obs(), self.doy
 
     def set_climate_data(self, climate_data: dict):
-        """ Set the climate data for the current day
-        """
+        """Set weather data and reference evapotranspiration for the current day."""
+        self.solar_radiation = climate_data.get("solar_radiation", np.nan)
+        self.max_temperature = climate_data.get("max_temperature", np.nan)
+        self.min_temperature = climate_data.get("min_temperature", np.nan)
+        self.RH_max_temperature = climate_data.get("RH_max_temperature", np.nan)
+        self.RH_min_temperature = climate_data.get("RH_min_temperature", np.nan)
+        self.wind_speed = climate_data.get("wind_speed", np.nan)
 
-        try:
-            self.solar_radiation = climate_data["solar_radiation"]
-            self.max_temperature = climate_data["max_temperature"]
-            self.min_temperature = climate_data["min_temperature"]
-            self.RH_max_temperature = climate_data["RH_max_temperature"]
-            self.RH_min_temperature = climate_data["RH_min_temperature"]
-            self.wind_speed = climate_data["wind_speed"]
-            self.ET0 = self.get_ET0()
-        except KeyError:
-            self.ET0 = climate_data["ET_0"]
+        et0 = climate_data.get("ET0")
+        if et0 is None:
+            et0 = climate_data.get("ET_0")
+        if et0 is not None and np.isfinite(et0):
+            self.ET0 = float(et0)
+        else:
+            weather_inputs = (
+                self.wind_speed,
+                self.max_temperature,
+                self.min_temperature,
+                self.RH_max_temperature,
+                self.RH_min_temperature,
+                self.solar_radiation,
+            )
+            if not np.all(np.isfinite(weather_inputs)):
+                raise ValueError(
+                    "Daily ET0 is missing or non-finite, and complete weather "
+                    "inputs are unavailable to estimate it."
+                )
+            self.ET0 = self.estimate_ET0()
 
         assert isinstance(self.ET0, float) or isinstance(self.ET0, np.floating)
         
@@ -64,6 +79,22 @@ class Cultivates:
         for crop in self.crops:
             crop._is_active = True if state[crop.crop_name][-1] > 0 else False # is active if days since plantations >= 1
             crop.set_state(state[crop.crop_name], self.doy)
+
+    def set_initial_thetas(
+        self,
+        thetas: float | tuple[float, ...] | np.ndarray,
+        crop_index: int = 0,
+    ) -> None:
+        crop = self.crops[crop_index]
+        if np.isscalar(thetas):
+            crop.soil.set_theta(float(thetas))
+            return
+
+        values = np.asarray(thetas, dtype=float)
+        expected = len(crop.soil.layers) + 1
+        if len(values) != expected:
+            raise ValueError(f"Expected {expected} soil moisture values, got {len(values)}")
+        crop.soil.set_thetas(values)
         
         
         
@@ -96,10 +127,9 @@ class Cultivates:
         """
         Returns daily reference evapotranspiration
         """
-        if self.ET0 is not np.nan:
-            return self.ET0
-        else:
-            return self.estimate_ET0()
+        if np.isfinite(self.ET0):
+            return float(self.ET0)
+        return self.estimate_ET0()
 
     def estimate_ET0(self) -> float:
         """

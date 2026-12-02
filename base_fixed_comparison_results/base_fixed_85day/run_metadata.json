@@ -1,0 +1,51 @@
+{
+  "seed": 42,
+  "year": 2018,
+  "initial_day_of_year": 295,
+  "simulation_days": 85,
+  "controller_cases": [
+    "rl_mpc",
+    "rl_rl",
+    "mpc_rl",
+    "mpc_mpc"
+  ],
+  "same_pv_and_load_profiles_for_all_cases": true,
+  "pv_load_profile_sha256": "2bdacbaf41f845abb122e34eaded4e9331dfd4863e0bf1ad5d906a7a7dc25155",
+  "same_daily_et0_profile_for_all_cases": true,
+  "same_initial_states_for_all_cases": true,
+  "initial_microgrid_state": [
+    3.0,
+    0.0,
+    0.0,
+    0.0,
+    100.0,
+    0.0,
+    0.0
+  ],
+  "initial_soil_moisture_by_layer": [
+    0.3,
+    0.1936718202040516,
+    0.1936718202040516,
+    0.1936718202040516,
+    0.1936718202040516
+  ],
+  "initial_tank_volume_m3": 3.0,
+  "tank_capacity_m3": 5,
+  "initial_battery_soe_kwh": 100.0,
+  "battery_bounds_kwh": [
+    20.0,
+    100
+  ],
+  "aquifer_parameters": {
+    "transmissivity_m2_s": 0.00040632175925925927,
+    "storativity": 0.19,
+    "well_radius_m": 0.127,
+    "finite_storage_capacity_modeled": false
+  },
+  "energy_purchase_note": "The simulator does not model grid imports. Negative energy residual is reported as an energy-deficit proxy, not measured energy purchased.",
+  "daily_et0_range_mm_day": [
+    2.9519999027252197,
+    5.932000160217285
+  ],
+  "yield_metric_note": "The 85-day relative-yield proxy is a geometric mean of daily Ky/Ks response factors, clipped to [0, 1]. It is not measured harvest yield; the configured potato stages total 115 days."
+}

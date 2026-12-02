@@ -1,5 +1,6 @@
 import casadi as ca
 import numpy as np
+import time
 from abc import ABC, abstractmethod
 from typing import Callable, Union
 from stable_baselines3.common.base_class import BaseAlgorithm
@@ -94,7 +95,12 @@ class RLPumpingPolicy(PumpingPolicy):
 def manage_batteries_ca(SoE: ca.SX,
                      P_fv: ca.SX,
                      P_demanded: ca.SX,
-                     P_pump: ca.SX) -> tuple[ca.SX, ca.SX]:
+                     P_pump: ca.SX,
+                     soe_max: float = SoE_max,
+                     soe_min: float = SoE_min,
+                     pbat_max: float = Pbat_max,
+                     charging_efficiency: float = n_c,
+                     discharging_efficiency: float = n_d) -> tuple[ca.SX, ca.SX]:
     """
     Choose the power to re/discharge the batteries and computes the next SoE
     :param SoE: State of Energy of the battery [kWh]
@@ -105,29 +111,43 @@ def manage_batteries_ca(SoE: ca.SX,
     """
 
     P_residual = P_fv - P_demanded - P_pump
-    Pbat = ca.if_else(ca.fabs(P_residual) > Pbat_max, ca.fmin(ca.fmax(P_residual, -Pbat_max), Pbat_max), P_residual)
+    Pbat = ca.if_else(ca.fabs(P_residual) > pbat_max, ca.fmin(ca.fmax(P_residual, -pbat_max), pbat_max), P_residual)
     P_not_used = P_residual - Pbat
 
-    delta_SoE = ca.if_else(Pbat >= 0, Pbat * n_c * (dt / 3600), Pbat / n_d * (dt / 3600))
+    delta_SoE = ca.if_else(Pbat >= 0, Pbat * charging_efficiency * (dt / 3600), Pbat / discharging_efficiency * (dt / 3600))
     next_SoE = SoE + delta_SoE
 
-    E_surplus = ca.if_else(next_SoE > SoE_max, next_SoE - SoE_max, 0)
-    E_deficit = ca.if_else(next_SoE < SoE_min, SoE_min - next_SoE, 0)
+    E_surplus = ca.if_else(next_SoE > soe_max, next_SoE - soe_max, 0)
+    E_deficit = ca.if_else(next_SoE < soe_min, soe_min - next_SoE, 0)
 
-    next_SoE = ca.fmin(ca.fmax(next_SoE, SoE_min), SoE_max)
+    next_SoE = ca.fmin(ca.fmax(next_SoE, soe_min), soe_max)
     #Pbat = ca.if_else(delta_SoE > 0, ca.fmax(SoE_max - SoE, 0) / (dt / 3600) / n_c, ca.fmin(SoE_min - SoE, 0) * n_d / (dt / 3600))
-    Pbat = ca.if_else(next_SoE > SoE_max , ca.fmax(SoE_max - SoE, 0) / (dt / 3600) / n_c, Pbat)
-    Pbat = ca.if_else(next_SoE < SoE_min , ca.fmin(SoE_min - SoE, 0) * n_d / (dt / 3600), Pbat)
+    Pbat = ca.if_else(next_SoE > soe_max , ca.fmax(soe_max - SoE, 0) / (dt / 3600) / charging_efficiency, Pbat)
+    Pbat = ca.if_else(next_SoE < soe_min , ca.fmin(soe_min - SoE, 0) * discharging_efficiency / (dt / 3600), Pbat)
 
     E_surplus += ca.if_else(P_not_used > 0, P_not_used * (dt / 3600), 0)
-    E_deficit += ca.if_else(P_not_used < 0, -P_not_used / n_d * (dt / 3600), 0)
+    E_deficit += ca.if_else(P_not_used < 0, -P_not_used / discharging_efficiency * (dt / 3600), 0)
 
     E_residual = E_surplus + E_deficit
 
     return Pbat, E_residual
 
 class MPCPumpingPolicy(PumpingPolicy):
-    def __init__(self, pv_model:Forecaster, pd_model:Forecaster, days_ahead:int=0):
+    def __init__(
+        self,
+        pv_model: Forecaster,
+        pd_model: Forecaster,
+        days_ahead: int = 0,
+        tank_capacity_m3: float = Vt_max,
+        tank_minimum_m3: float = Vt_min,
+        battery_capacity_kwh: float = SoE_max,
+        battery_minimum_kwh: float = SoE_min,
+        battery_maximum_power_kw: float = Pbat_max,
+        charging_efficiency: float = n_c,
+        discharging_efficiency: float = n_d,
+        maximum_pump_flow_ls: float = Q_p_max,
+        maximum_irrigation_flow_ls: float = I_max,
+    ):
         super().__init__(n_crops=1)
         
         self.prev_Q = 0.0  # Previous flow rate
@@ -135,6 +155,15 @@ class MPCPumpingPolicy(PumpingPolicy):
         self.domestic_model = pd_model
         self.ten_min_counter:int = 0
         self.days_ahead = days_ahead
+        self.tank_capacity_m3 = tank_capacity_m3
+        self.tank_minimum_m3 = tank_minimum_m3
+        self.battery_capacity_kwh = battery_capacity_kwh
+        self.battery_minimum_kwh = battery_minimum_kwh
+        self.battery_maximum_power_kw = battery_maximum_power_kw
+        self.charging_efficiency = charging_efficiency
+        self.discharging_efficiency = discharging_efficiency
+        self.maximum_pump_flow_ls = maximum_pump_flow_ls
+        self.maximum_irrigation_flow_ls = maximum_irrigation_flow_ls
 
 
         self.pv:list = None
@@ -143,6 +172,12 @@ class MPCPumpingPolicy(PumpingPolicy):
         self.pd_predictions:np.ndarray = None
 
         self.previous_solution:np.ndarray = None
+        self._solver_cache: dict[int, ca.Function] = {}
+        self.solver_cache_hits = 0
+        self.solver_cache_misses = 0
+        self.solver_calls = 0
+        self.solver_build_seconds = 0.0
+        self.solver_solve_seconds = 0.0
 
     def init_buffer(self, pv:np.ndarray, pd:np.ndarray):
         """
@@ -177,6 +212,80 @@ class MPCPumpingPolicy(PumpingPolicy):
         
         p_pv_predicted = self.pv_model.predict(np.array(self.pv), N)
         return p_pv_predicted, self.pd_predictions[-N:]
+
+    def _build_solver(self, N: int) -> ca.Function:
+        U = ca.SX.sym("U", 2, N)
+        X = ca.SX.sym("X", 5, N + 1)
+        parameters = ca.SX.sym("parameters", 5 + 3 * N)
+        cost = 0
+
+        constraints = [
+            X[0, 0] - parameters[0],
+            X[1, 0] - parameters[1],
+            X[2, 0] - parameters[2],
+            X[3, 0] - parameters[3],
+            X[4, 0] - parameters[4],
+        ]
+
+        for j in range(N):
+            p_pv = parameters[5 + j]
+            p_d = parameters[5 + N + j]
+            v_req = parameters[5 + 2 * N + j] + 1e-6
+
+            constraints.append(
+                X[0, j + 1] - (X[0, j] + (U[0, j] - U[1, j]) * dt / 1000)
+            )
+            constraints.append(
+                X[1, j + 1]
+                - ca.if_else(
+                    j == 144,
+                    U[1, j] * dt / 1000,
+                    X[1, j] + U[1, j] * dt / 1000,
+                )
+            )
+            constraints.append(
+                X[2, j + 1]
+                - ((1 - 0.0540) * X[2, j] + 0.0939 * U[0, j] - 0.1404 * X[4, j])
+            )
+            p_bat, e_res = manage_batteries_ca(
+                X[3, j],
+                p_pv,
+                p_d,
+                U[0, j],
+                soe_max=self.battery_capacity_kwh,
+                soe_min=self.battery_minimum_kwh,
+                pbat_max=self.battery_maximum_power_kw,
+                charging_efficiency=self.charging_efficiency,
+                discharging_efficiency=self.discharging_efficiency,
+            )
+            constraints.append(X[3, j + 1] - (X[3, j] + p_bat * dt / 3600))
+            constraints.append(X[4, j + 1] - U[0, j])
+            constraints.extend(
+                [
+                    X[0, j + 1],
+                    X[1, j + 1],
+                    X[2, j + 1],
+                    X[3, j + 1],
+                    U[0, j],
+                    U[1, j],
+                ]
+            )
+
+            ref_tracking = ((v_req - X[1, j + 1]) / v_req) ** 2
+            e_bought = ca.if_else(e_res > 0, 0, -e_res)
+            cost += ref_tracking + e_bought**2
+
+        decision_variables = ca.vertcat(ca.reshape(X, -1, 1), ca.reshape(U, -1, 1))
+        nlp_control = {
+            "x": decision_variables,
+            "p": parameters,
+            "f": cost,
+            "g": ca.vertcat(*constraints),
+        }
+        opts = {"ipopt.print_level": 0, "print_time": 0}
+        return ca.nlpsol(
+            f"solver_control_{id(self)}_{N}", "ipopt", nlp_control, opts
+        )
     
     def get_action(self, water_reqs:np.ndarray, observation:np.ndarray, disturbances:np.ndarray) -> np.ndarray:
         water_reqs = water_reqs[:self.days_ahead + 1]
@@ -184,54 +293,7 @@ class MPCPumpingPolicy(PumpingPolicy):
         p_pv = disturbances[0]  # PV power
         p_d = disturbances[1]  # Domestic power
     
-        # Define optimization variables
-        U = ca.SX.sym("U", 2, N)  # Control inputs
-        X = ca.SX.sym("X", 5, N + 1)  # States
-        K_p = 1.0
-        # Define the cost function and constraints
-        cost = 0
-
         p_pv_preds, p_d_preds = self.get_predictions(p_pv, p_d, N)
-
-        v_tank, v_irr, drawdown, soe = observation[0], observation[1], observation[2], observation[4]
-
-
-        # Initial conditions
-        constraints = [(X[0,0] - v_tank),  # v_tanks
-                    (X[1,0] - v_irr),   # v_irrs
-                    (X[2,0] - drawdown),  # drawdown
-                    (X[3,0]- soe), # soe
-                    (X[4,0] - self.prev_Q)] # Previous qp
-                    
-
-        for j in range(N):
-            v_req = water_reqs[j//144]
-            # Dynamics constraint
-            
-            constraints.append(X[0,j + 1] - (X[0, j] + (U[0, j]-U[1, j])*dt/1000))  # Vtanks
-            constraints.append(
-                X[1, j + 1] - ca.if_else(j == 144, (U[1, j] * dt / 1000), (X[1, j] + U[1, j] * dt / 1000))
-            )  # Virrs
-            constraints.append(X[2,j + 1] - ((1-0.0540)*X[2,j] + 0.0939*U[0,j] - 0.1404*X[4,j])) # Drawdown
-            p_bat, e_res = manage_batteries_ca(X[3, j], float(p_pv_preds[j]), float(p_d_preds[j]), K_p*U[0, j])
-            constraints.append(X[3,j + 1] - (X[3, j] + p_bat*dt/3600))  # SoE
-            constraints.append(X[4,j + 1] - U[0,j])  # Previous qp
-            
-            # Update 
-
-            constraints.append(X[0,j+1])
-            constraints.append(X[1,j+1])
-            constraints.append(X[2,j+1])
-            constraints.append(X[3,j+1])
-            #constraints.append(X[4,j+1])
-
-            constraints.append(U[0,j])
-            constraints.append(U[1,j])
-            v_req += 1e-6  # to avoid division by zero
-            ref_tracking = ((v_req - X[1, j+1])/v_req)**2
-            e_bought = ca.if_else(e_res > 0, 0, -e_res)
-            # cost += -e_bought**2
-            cost += ref_tracking + e_bought**2
 
 
         # Define bounds for constraints
@@ -243,37 +305,65 @@ class MPCPumpingPolicy(PumpingPolicy):
             lbg.extend([0, 0, 0, 0, 0])  # Lower bounds for dynamics
             ubg.extend([0, 0, 0, 0, 0])  # Upper bounds for dynamics
 
-            lbg.extend([1, 0, -1, 20])  # Lower bounds 
-            ubg.extend([5, v_req*1.05, 1, 100])  # Upper bounds
+            lbg.extend(
+                [self.tank_minimum_m3, 0, -1, self.battery_minimum_kwh]
+            )
+            ubg.extend(
+                [
+                    self.tank_capacity_m3,
+                    (water_reqs[-1] + 1e-6) * 1.05,
+                    1,
+                    self.battery_capacity_kwh,
+                ]
+            )
 
             # Inequality constraint for U[0, j] >= 0
             lbg.extend([0, 0])  # Lower bound
-            ubg.extend([1.0, 1.0])  # No upper bound
+            ubg.extend(
+                [self.maximum_pump_flow_ls, self.maximum_irrigation_flow_ls]
+            )
             
 
-        # Combine decision variables into a single vector
-        decision_variables = ca.vertcat(ca.reshape(X, -1, 1), ca.reshape(U, -1, 1))
-        # Create the NLP problem
-        nlp_control = {
-            'x': decision_variables,  # Decision variables
-            'f': cost,             # Objective function
-            'g': ca.vertcat(*constraints)  # Constraints
-        }
+        solver_control = self._solver_cache.get(N)
+        if solver_control is None:
+            self.solver_cache_misses += 1
+            build_started = time.perf_counter()
+            solver_control = self._build_solver(N)
+            self.solver_build_seconds += time.perf_counter() - build_started
+            self._solver_cache[N] = solver_control
+        else:
+            self.solver_cache_hits += 1
 
-        opts = {'ipopt.print_level':0, 'print_time':0}
-
-        # Create the solver
-        solver_control = ca.nlpsol('solver_control', 'ipopt', nlp_control, opts)
-        #
         if self.previous_solution is not None and N != (1 + self.days_ahead) * 144:
             x0 = self.previous_solution
         else:
             x0 = np.zeros((5 * (N + 1) + 2 * N,))
-        solution_control = solver_control(
-            x0=x0,  # Initial guess
-            lbg=lbg,  # Lower bound on constraints
-            ubg=ubg   # Upper bound on constraints
+
+        water_req_steps = np.array(
+            [water_reqs[j // 144] for j in range(N)], dtype=float
         )
+        solver_parameters = np.concatenate(
+            (
+                np.asarray(
+                    [observation[0], observation[1], observation[2], observation[4], self.prev_Q],
+                    dtype=float,
+                ),
+                np.asarray(p_pv_preds, dtype=float),
+                np.asarray(p_d_preds, dtype=float),
+                water_req_steps,
+            )
+        )
+        self.solver_calls += 1
+        solve_started = time.perf_counter()
+        try:
+            solution_control = solver_control(
+                x0=x0,  # Initial guess
+                p=solver_parameters,
+                lbg=lbg,  # Lower bound on constraints
+                ubg=ubg   # Upper bound on constraints
+            )
+        finally:
+            self.solver_solve_seconds += time.perf_counter() - solve_started
 
         # Extract the solution for decision variables
         solution_values = solution_control['x']

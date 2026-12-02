@@ -1,0 +1,32 @@
+Simulation Case: RL_MPC
+  - Relative Yield: 100.00 %
+  - Water Usage: 285.63 m3
+  - Energy Purchased: -357.99 kWh
+  - Net Energy: 31637.12 kWh
+  - Reference Tracking Error: 4.79 %
+  - Water Requirement: 272.56 m3
+
+Simulation Case: RL_RL
+  - Relative Yield: 100.00 %
+  - Water Usage: 269.60 m3
+  - Energy Purchased: -464.92 kWh
+  - Net Energy: 31653.34 kWh
+  - Reference Tracking Error: 1.78 %
+  - Water Requirement: 274.68 m3
+
+Simulation Case: MPC_RL
+  - Relative Yield: 100.00 %
+  - Water Usage: 275.13 m3
+  - Energy Purchased: -479.35 kWh
+  - Net Energy: 31647.16 kWh
+  - Reference Tracking Error: 1.28 %
+  - Water Requirement: 278.16 m3
+
+Simulation Case: MPC_MPC
+  - Relative Yield: 100.00 %
+  - Water Usage: 287.06 m3
+  - Energy Purchased: -345.88 kWh
+  - Net Energy: 31635.71 kWh
+  - Reference Tracking Error: 4.68 %
+  - Water Requirement: 274.21 m3
+

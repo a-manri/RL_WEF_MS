@@ -8,19 +8,54 @@ import numpy as np
 from environments.utils.funcionesEMS import *
 import copy
 import random
+from environments.Data.WMS.WMS_profile import potato
+from experiment_config import ExperimentConfig
 
 
 class SimuEnv:
     def __init__(self, irrigation_policy: Callable, ems_policy: PumpingPolicy, 
                  year:int = 2018,
-                 seed: int = None):
+                 seed: int = None,
+                 experiment_config: ExperimentConfig | None = None):
 
-        if seed is not None:
-            np.random.seed(seed)
-            random.seed(seed)
+        self.config = experiment_config or ExperimentConfig(
+            year=year,
+            seed=seed if seed is not None else 42,
+        )
+        self.seed = seed if seed is not None else self.config.seed
+        self.profile_rng = random.Random(self.seed)
+        np.random.seed(self.seed)
+        random.seed(self.seed)
 
-        self.microgrid_env: EnergyWaterMG = EnergyWaterMG()
-        self.cultivate_env: Cultivates = Cultivates()
+        battery = self.config.battery
+        tank = self.config.tank
+        aquifer = self.config.aquifer
+        self.microgrid_env: EnergyWaterMG = EnergyWaterMG(
+            n_crops=1,
+            tank_capacity_m3=tank.capacity_m3,
+            tank_minimum_m3=tank.minimum_m3,
+            initial_tank_m3=tank.initial_m3,
+            initial_soc_kwh=battery.initial_soc_kwh,
+            battery_capacity_kwh=battery.capacity_kwh,
+            battery_minimum_kwh=battery.minimum_soc_kwh,
+            battery_maximum_power_kw=battery.maximum_power_kw,
+            charging_efficiency=battery.charging_efficiency,
+            discharging_efficiency=battery.discharging_efficiency,
+            aquifer_transmissivity=aquifer.transmissivity_m2_s,
+            aquifer_storage=aquifer.storage_coefficient,
+            well_radius=aquifer.well_radius_m,
+            initial_height_m=tank.initial_height_m,
+            maximum_pump_flow_ls=tank.maximum_pump_flow_ls,
+            maximum_irrigation_flow_ls=tank.maximum_irrigation_flow_ls,
+        )
+        crop_profile = (
+            copy.deepcopy(self.config.crop.profile)
+            if self.config.crop.profile
+            else copy.deepcopy(potato)
+        )
+        if self.config.crop.plantation_day is not None:
+            crop_profile["plantation_day"] = self.config.crop.plantation_day
+        self.cultivate_env: Cultivates = Cultivates(crop_params=[crop_profile])
 
         self.irrigation_policy: IrrigationPolicy = irrigation_policy
         self.ems_policy: PumpingPolicy = ems_policy
@@ -28,8 +63,45 @@ class SimuEnv:
         self.global_weather_data: pd.DataFrame = pd.read_csv("environments/Data/WMS/extracted_data.csv", index_col=None)
         self.daily_weather_data: pd.DataFrame = None
         
-        self.ten_min_weather_data: np.ndarray[np.floating, int] = solar_power(get_rad("ver"), get_temperatura("ver"))
-        self.ten_min_demand: np.ndarray[np.floating, int] = get_demand()
+        profile_config = self.config.microgrid_profiles
+        if profile_config.pv_profile_10min_kw is not None:
+            self.ten_min_weather_data = np.asarray(
+                profile_config.pv_profile_10min_kw, dtype=float
+            ).ravel()
+        elif profile_config.pv_profile_path is not None:
+            self.ten_min_weather_data = np.genfromtxt(
+                profile_config.pv_profile_path,
+                delimiter=",",
+            ).ravel()
+        else:
+            self.ten_min_weather_data = solar_power(
+                get_rad("ver"), get_temperatura("ver")
+            )
+
+        if profile_config.load_profile_10min_kw is not None:
+            self.ten_min_demand = np.asarray(
+                profile_config.load_profile_10min_kw, dtype=float
+            ).ravel()
+        elif profile_config.load_profile_path is not None:
+            self.ten_min_demand = np.genfromtxt(
+                profile_config.load_profile_path,
+                delimiter=",",
+            ).ravel()
+        else:
+            self.ten_min_demand = get_demand()
+
+        if (
+            self.ten_min_weather_data.size < 144
+            or self.ten_min_demand.size < 144
+        ):
+            raise ValueError("PV and load profiles must each contain at least one full day.")
+        if not (
+            np.all(np.isfinite(self.ten_min_weather_data))
+            and np.all(np.isfinite(self.ten_min_demand))
+        ):
+            raise ValueError("PV and load profiles must contain only finite values.")
+        if not 0.0 <= profile_config.profile_mix_fraction <= 1.0:
+            raise ValueError("profile_mix_fraction must be between 0 and 1.")
         
         self.pv_daily_profile: np.ndarray[np.floating, int] = None
         self.prev_pv_daily_profile: np.ndarray[np.floating, int] = None
@@ -41,10 +113,10 @@ class SimuEnv:
         self.mg_data: dict[str, np.ndarray[np.floating, int]] = {}
         self.crop_data: dict[str, np.ndarray[np.floating, int]] = {}
         self.soil_data: dict[str, np.ndarray[np.floating, int]] = {}
-        self.init_year = year
+        self.init_year = self.config.year
 
 
-        self.surface_area: float = 1000  # [m2]
+        self.surface_area: float = self.config.field_area_m2
         self.update_10_min_weather()
         self.update_10_min_weather()
 
@@ -55,7 +127,11 @@ class SimuEnv:
         self.days_since_started = 1
         return self.days_since_started
 
-    def run(self, init_doy: int, total_days: int):
+    def run(self, init_doy: int, total_days: int, seed: int = None):
+        run_seed = self.seed if seed is None else seed
+        np.random.seed(run_seed)
+        random.seed(run_seed)
+        self.profile_rng.seed(run_seed)
 
         self.start(init_doy)
 
@@ -63,14 +139,24 @@ class SimuEnv:
         end_of_day_samples = np.zeros((total_days, 7), dtype=np.float32)  # 7 microgrid features
         v_reqs_hist = np.zeros(total_days, dtype=np.float32)
         v_irrs_hist = np.zeros(total_days, dtype=np.float32)
+        et0_hist = np.zeros(total_days, dtype=np.float32)
+        actual_crop_et_hist = np.zeros(total_days, dtype=np.float32)
+        potential_crop_et_hist = np.zeros(total_days, dtype=np.float32)
+        crop_days_hist = np.zeros(total_days, dtype=np.int32)
 
 
-        cultivate_obs, doy = self.cultivate_env.start()    
+        cultivate_obs, doy = self.cultivate_env.start(seed=seed)
+        initial_moisture = self.config.crop.initial_soil_moisture
+        if initial_moisture is not None:
+            self.cultivate_env.set_initial_thetas(initial_moisture)
+            cultivate_obs = self.cultivate_env.get_obs()
         cultivate_obs_hist[0, :] = copy.deepcopy(cultivate_obs["potato"])    
+        initial_soil_moisture = self.cultivate_env.crops[0].soil.get_thetas().copy()
         
         mg_observations = np.zeros((total_days * 144 + 1, 7), dtype=np.float32)  
         mg_dis_hist = np.zeros((total_days * 144, 2), dtype=np.float32)
         mg_actions = np.zeros((total_days * 144, 2))
+        mg_executed_actions = np.zeros((total_days * 144, 2))
         
         mg_obs = self.microgrid_env.start()
         mg_observations[0, :] = mg_obs
@@ -82,6 +168,7 @@ class SimuEnv:
             mm_reqs = self.irrigation_policy.get_action(cultivate_obs, wms_disturbances, doy)  # water requirement [m]
             
             v_reqs = mm_reqs*self.surface_area  # water requirement [m3]
+            et0_hist[day] = weather_data["ET0"]
             
             self.update_10_min_weather()
 
@@ -95,15 +182,27 @@ class SimuEnv:
                 mg_observations[day*144 + i + 1, :] = mg_obs
                 mg_dis_hist[day*144 + i, :] = disturbances
                 mg_actions[day*144 + i, :] = mg_action
+                mg_executed_actions[day*144 + i, :] = np.concatenate(
+                    (
+                        self.microgrid_env.prev_Qps,
+                        self.microgrid_env.prev_Qirrs,
+                    )
+                )
 
                 print(f"Day {day+1}, 10-min interval {i+1}/144 completed.", end="\r")
         
-            v_irrs = prev_mg_obs[1]
+            v_irrs = mg_obs[1]
             v_irrs_hist[day] = v_irrs
             v_reqs_hist[day] = v_reqs[0]
-            end_of_day_samples[day, :] = prev_mg_obs
+            end_of_day_samples[day, :] = mg_obs
 
+            crop = self.cultivate_env.crops[0]
+            crop_was_active = crop.is_active()
             cultivate_obs, doy = self.cultivate_env.step([v_irrs/1000], weather_data)
+            if crop_was_active:
+                actual_crop_et_hist[day] = crop.crop_evapotranspiration
+                potential_crop_et_hist[day] = crop.potential_crop_evapotranspiration
+                crop_days_hist[day] = crop.days_since_plantation
             cultivate_obs_hist[day+1,:] = copy.deepcopy(cultivate_obs["potato"])
 
             self.doy = np.clip((self.doy + 1) % 365, 1, 365)
@@ -116,12 +215,18 @@ class SimuEnv:
                         "mg_obs": mg_observations, 
                         "mg_dis": mg_dis_hist,
                         "mg_actions": mg_actions,
+                        "mg_executed_actions": mg_executed_actions,
                         "end_of_day_samples": end_of_day_samples
                         }
         
         self.crop_data = {"cultivate_obs": cultivate_obs_hist,
                           "v_reqs": v_reqs_hist,
-                          "v_irrs": v_irrs_hist
+                          "v_irrs": v_irrs_hist,
+                          "ET0": et0_hist,
+                          "initial_soil_moisture": initial_soil_moisture,
+                          "actual_crop_et_mm": actual_crop_et_hist,
+                          "potential_crop_et_mm": potential_crop_et_hist,
+                          "days_since_plantation": crop_days_hist,
                           }
         
         return
@@ -183,15 +288,21 @@ class SimuEnv:
         """Pick a weather data time series for an entire day.
         It uses mixed-up signals for data augmentation."""
         
-        n_days = self.ten_min_weather_data.shape[0] // 144
+        n_days = min(
+            self.ten_min_weather_data.shape[0],
+            self.ten_min_demand.shape[0],
+        ) // 144
 
-        j = random.randint(0, n_days - 1) # pick a random day  
+        j = self.profile_rng.randint(0, n_days - 1) # pick a random day
         jdex = 144*j # index of the start of a daily profile
         
-        i = random.randint(0, n_days-1)
+        i = self.profile_rng.randint(0, n_days-1)
         index = 144*i
 
-        lambda_ = random.uniform(0, .2)
+        lambda_ = self.profile_rng.uniform(
+            0,
+            self.config.microgrid_profiles.profile_mix_fraction,
+        )
 
         pv_day_val = self.ten_min_weather_data[jdex:jdex+144]
         other_pv_day_val = self.ten_min_weather_data[index:index+144]

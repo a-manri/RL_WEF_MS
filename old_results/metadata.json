@@ -1,0 +1,40 @@
+{
+  "archived_at": "2026-12-01T17:35:08-03:00",
+  "source": "Existing simu_results/wef_ms pickle files; no simulation rerun during archive.",
+  "source_script_run_flag": false,
+  "days_per_case": 85,
+  "seed_setting_in_current_script": 42,
+  "seed_provenance": "The cached pickle files do not contain their generation seed; 42 is the current script setting, not independently verifiable for the cache.",
+  "case_names": [
+    "RL_MPC",
+    "RL_RL",
+    "MPC_RL",
+    "MPC_MPC"
+  ],
+  "source_pickle_modified_times": {
+    "simu_results\\wef_ms\\rl_mpc\\mg_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\rl_mpc\\crop_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\rl_mpc\\soil_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\rl_rl\\mg_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\rl_rl\\crop_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\rl_rl\\soil_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\mpc_rl\\mg_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\mpc_rl\\crop_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\mpc_rl\\soil_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\mpc_mpc\\mg_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\mpc_mpc\\crop_data.pkl": "2026-10-29T20:57:48",
+    "simu_results\\wef_ms\\mpc_mpc\\soil_data.pkl": "2026-10-29T20:57:48"
+  },
+  "aquifer_capacity": "Not represented as a finite stored volume; model parameters are transmissivity, storativity and well radius, with drawdown modeled.",
+  "energy_metric_note": "The current script calls the signed sum of negative mg_obs[:, 5] energy residuals Energy Purchased. The model has no grid-import variable; this is a negative energy-deficit measure, not recorded purchases. Positive and negative residual proxies are stored in reported_metrics.json.",
+  "archived_existing_plots": [
+    "energy_purchased.png",
+    "errors.pdf",
+    "mg_data_days.png",
+    "net_energy.png",
+    "pumpings.pdf",
+    "ref_tracking_error.png",
+    "relative_yields.png",
+    "water_usages.png"
+  ]
+}

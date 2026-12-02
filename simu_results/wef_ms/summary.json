@@ -1,0 +1,50 @@
+[
+  {
+    "simulation_case": "RL_MPC",
+    "days": 85,
+    "relative_yield_percent": 98.81433868408203,
+    "water_usage_m3": 469.9965515136719,
+    "water_requirement_m3": 448.5439758300781,
+    "reference_tracking_error_percent": 4.7704548835754395,
+    "energy_deficit_proxy_kwh": 379.80133056640625,
+    "energy_surplus_proxy_kwh": 31796.171875,
+    "net_electrical_energy_kwh": 37083.8671875,
+    "net_energy_residual_kwh": 31416.37109375
+  },
+  {
+    "simulation_case": "RL_RL",
+    "days": 85,
+    "relative_yield_percent": 98.54928588867188,
+    "water_usage_m3": 467.430419921875,
+    "water_requirement_m3": 471.533447265625,
+    "reference_tracking_error_percent": 1.083749532699585,
+    "energy_deficit_proxy_kwh": 645.982177734375,
+    "energy_surplus_proxy_kwh": 32062.830078125,
+    "net_electrical_energy_kwh": 37091.46875,
+    "net_energy_residual_kwh": 31416.84765625
+  },
+  {
+    "simulation_case": "MPC_RL",
+    "days": 85,
+    "relative_yield_percent": 99.85676574707031,
+    "water_usage_m3": 486.4540100097656,
+    "water_requirement_m3": 488.7437744140625,
+    "reference_tracking_error_percent": 0.7982332110404968,
+    "energy_deficit_proxy_kwh": 656.1875610351562,
+    "energy_surplus_proxy_kwh": 32054.484375,
+    "net_electrical_energy_kwh": 37069.84375,
+    "net_energy_residual_kwh": 31398.296875
+  },
+  {
+    "simulation_case": "MPC_MPC",
+    "days": 85,
+    "relative_yield_percent": 99.64640045166016,
+    "water_usage_m3": 495.7176208496094,
+    "water_requirement_m3": 473.68084716796875,
+    "reference_tracking_error_percent": 4.666413307189941,
+    "energy_deficit_proxy_kwh": 370.19720458984375,
+    "energy_surplus_proxy_kwh": 31756.064453125,
+    "net_electrical_energy_kwh": 37047.6328125,
+    "net_energy_residual_kwh": 31385.8671875
+  }
+]

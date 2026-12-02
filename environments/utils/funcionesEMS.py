@@ -122,7 +122,12 @@ def follow_ref_rew_1(s:np.ndarray[Any, np.dtype[np.floating]],
 def manage_batteries(SoE: float,
                      P_fv: float,
                      P_demanded: float,
-                     P_pumps: Iterable[float]) -> Tuple[float, float, float]:
+                     P_pumps: Iterable[float],
+                     soe_max: float = SoE_max,
+                     soe_min: float = SoE_min,
+                     pbat_max: float = Pbat_max,
+                     charging_efficiency: float = n_c,
+                     discharging_efficiency: float = n_d) -> Tuple[float, float, float]:
     """
     Choose the power to re/discharge the batteries and computes the next SoE
     :param SoE: State of Energy of the battery [kWh]
@@ -136,32 +141,32 @@ def manage_batteries(SoE: float,
     P_pump = sum(P_pumps)
 
     P_residual = P_fv - P_demanded - P_pump
-    if not -Pbat_max <= P_residual <= Pbat_max:  # The surplus is out of the power bounds of the battery
-        Pbat = np.clip(P_residual, -Pbat_max, Pbat_max)  # positive for surplus, negative for deficit
+    if not -pbat_max <= P_residual <= pbat_max:  # The surplus is out of the power bounds of the battery
+        Pbat = np.clip(P_residual, -pbat_max, pbat_max)  # positive for surplus, negative for deficit
         P_not_used = P_residual - Pbat  # positive for surplus, negative for deficit. In case of negative value is P not available
 
     else:
         P_not_used = 0
         Pbat = P_residual
 
-    delta_SoE = np.max([Pbat, 0]) * n_c * (dt / 3600) + np.min([Pbat, 0]) / n_d * (dt / 3600)  # [kWh]
+    delta_SoE = np.max([Pbat, 0]) * charging_efficiency * (dt / 3600) + np.min([Pbat, 0]) / discharging_efficiency * (dt / 3600)  # [kWh]
     next_SoE = SoE + delta_SoE
 
-    if SoE_min <= next_SoE <= SoE_max:  # The recharge is done immediately
+    if soe_min <= next_SoE <= soe_max:  # The recharge is done immediately
         Pbat = Pbat
     else:  # The re/discharge is done but there is a surplus/deficit of energy
-        E_surplus = next_SoE - SoE_max if next_SoE > SoE_max else 0
-        E_deficit = next_SoE - SoE_min if next_SoE < SoE_min else 0
+        E_surplus = next_SoE - soe_max if next_SoE > soe_max else 0
+        E_deficit = next_SoE - soe_min if next_SoE < soe_min else 0
 
-        next_SoE = np.clip(next_SoE, SoE_min, SoE_max)
+        next_SoE = np.clip(next_SoE, soe_min, soe_max)
         
-        Pbat = np.max([SoE_max - SoE, 0]) / (dt / 3600) / n_c if next_SoE > SoE_max else Pbat
+        Pbat = np.max([soe_max - SoE, 0]) / (dt / 3600) / charging_efficiency if next_SoE > soe_max else Pbat
         
-        Pbat = np.min([SoE_min - SoE, 0]) * n_d / (dt / 3600) if next_SoE < SoE_min else Pbat
+        Pbat = np.min([soe_min - SoE, 0]) * discharging_efficiency / (dt / 3600) if next_SoE < soe_min else Pbat
         # Pbat = np.max([SoE_max - SoE, 0]) / (dt / 3600) / n_c + np.min([SoE_min - SoE, 0]) * n_d / (dt / 3600)
 
     E_surplus = E_surplus + P_not_used * (dt / 3600) if P_not_used > 0 else E_surplus
-    E_deficit = E_deficit + P_not_used / n_d * (dt / 3600) if P_not_used < 0 else E_deficit
+    E_deficit = E_deficit + P_not_used / discharging_efficiency * (dt / 3600) if P_not_used < 0 else E_deficit
 
     E_residual = E_surplus + E_deficit
 
