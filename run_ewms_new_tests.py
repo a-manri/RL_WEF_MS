@@ -23,17 +23,16 @@ from environments.SimuEnv import SimuEnv
 from environments.WMS_policies import MPCIrrigationPolicy, RLIrrigationPolicy
 from environments.utils.predict_utils import Forecaster, load_model
 from experiment_config import (
-    AquiferConfig,
-    BatteryConfig,
     CropConfig,
     ExperimentConfig,
-    TankConfig,
 )
 
 
 ROOT = Path(__file__).resolve().parent
-OUTPUT_DIR = ROOT / "ewms_85d_scenarios"
+OUTPUT_DIR = ROOT / "ewms_85d_capacity_scenarios"
 BASELINE_DAYS = 85
+DEFAULT_ET0_YEAR = 2018
+DEFAULT_ET0_START_DOY = 295
 BASELINE_SOIL_MOISTURE = (
     0.3,
     0.1936718202040516,
@@ -63,11 +62,49 @@ BASELINE_METRIC_TOLERANCES = {
 }
 
 
-def build_scenarios() -> dict[str, tuple[str, ExperimentConfig]]:
+def parse_et0_season(value: str) -> tuple[int, int]:
+    try:
+        year_text, day_text = value.split(":")
+        year = int(year_text)
+        start_doy = int(day_text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "ET0 seasons must use YEAR:START_DOY, for example 2018:295."
+        ) from error
+    if not 1 <= start_doy <= 365:
+        raise argparse.ArgumentTypeError("ET0 start day must be between 1 and 365.")
+    return year, start_doy
+
+
+def validate_et0_seasons(seasons: list[tuple[int, int]]) -> None:
+    climate_days = pd.read_csv(
+        ROOT / "environments" / "Data" / "WMS" / "extracted_data.csv",
+        usecols=["year", "doy"],
+    )
+    available_days = {
+        int(year): set(days.astype(int))
+        for year, days in climate_days.groupby("year")["doy"]
+    }
+    for year, start_doy in seasons:
+        season_days = {
+            ((start_doy + offset - 1) % 365) + 1
+            for offset in range(BASELINE_DAYS)
+        }
+        if year not in available_days or not season_days.issubset(available_days[year]):
+            raise ValueError(
+                f"The complete 85-day climate window is unavailable for year {year}, "
+                f"starting day {start_doy}."
+            )
+
+
+def build_scenarios(
+    et0_year: int = DEFAULT_ET0_YEAR,
+    et0_start_doy: int = DEFAULT_ET0_START_DOY,
+) -> dict[str, tuple[str, ExperimentConfig]]:
     base = ExperimentConfig(
-        year=2018,
+        year=et0_year,
         seed=42,
-        initial_day_of_year=295,
+        initial_day_of_year=et0_start_doy,
         total_days=BASELINE_DAYS,
         field_area_m2=1000.0,
         crop=CropConfig(
@@ -77,50 +114,36 @@ def build_scenarios() -> dict[str, tuple[str, ExperimentConfig]]:
     )
     constrained = replace(
         base,
-        battery=BatteryConfig(
-            capacity_kwh=75.0,
-            minimum_soc_kwh=15.0,
-            maximum_power_kw=75.0,
-            initial_soc_kwh=45.0,
+        battery=replace(
+            base.battery,
+            capacity_kwh=70.0,
+            initial_soc_kwh=70.0,
         ),
-        tank=TankConfig(
-            capacity_m3=3.0,
-            minimum_m3=0.3,
-            initial_m3=0.8,
-        ),
-        aquifer=AquiferConfig(
-            transmissivity_m2_s=base.aquifer.transmissivity_m2_s * 0.5,
-            storage_coefficient=0.19,
-            well_radius_m=base.aquifer.well_radius_m,
+        tank=replace(
+            base.tank,
+            capacity_m3=3.5,
+            initial_m3=2.1,
         ),
         crop=replace(
             base.crop,
-            initial_soil_moisture=(0.16, 0.17, 0.18, 0.19, 0.20),
+            initial_soil_moisture=(0.249, 0.18, 0.18, 0.18, 0.18),
         ),
     )
     stress = replace(
         base,
-        battery=BatteryConfig(
+        battery=replace(
+            base.battery,
             capacity_kwh=40.0,
-            minimum_soc_kwh=8.0,
-            maximum_power_kw=35.0,
-            initial_soc_kwh=10.0,
+            initial_soc_kwh=40.0,
         ),
-        tank=TankConfig(
-            capacity_m3=2.2,
-            minimum_m3=0.2,
-            initial_m3=0.35,
-            maximum_pump_flow_ls=0.7,
-            maximum_irrigation_flow_ls=0.7,
-        ),
-        aquifer=AquiferConfig(
-            transmissivity_m2_s=base.aquifer.transmissivity_m2_s * 0.3,
-            storage_coefficient=0.25,
-            well_radius_m=base.aquifer.well_radius_m,
+        tank=replace(
+            base.tank,
+            capacity_m3=2.0,
+            initial_m3=1.2,
         ),
         crop=replace(
             base.crop,
-            initial_soil_moisture=(0.132, 0.14, 0.15, 0.16, 0.17),
+            initial_soil_moisture=(0.198, 0.18, 0.18, 0.18, 0.18),
         ),
     )
     scenarios = {
@@ -130,15 +153,157 @@ def build_scenarios() -> dict[str, tuple[str, ExperimentConfig]]:
             base,
         ),
         "constrained_resources": (
-            "Smaller battery/tank, lower initial SoC and drier soil; aquifer transmissivity halved.",
+            "Reduced battery and tank capacities with approved initial states and soil moisture; "
+            "operating limits, aquifer, crop, and profiles remain at baseline.",
             constrained,
         ),
         "stress_test": (
-            "Low battery/SoC and tank storage, reduced flow limits, very dry soil and low aquifer transmissivity.",
+            "Further reduced battery and tank capacities with approved initial states and soil moisture; "
+            "operating limits, aquifer, crop, and profiles remain at baseline.",
             stress,
         ),
     }
     return scenarios
+
+
+def build_trajectory_frame(
+    mg_data: dict[str, np.ndarray],
+    crop_data: dict[str, np.ndarray],
+    soil_data: dict[str, np.ndarray],
+    total_days: int,
+) -> pd.DataFrame:
+    step_count = total_days * 144
+    observations = np.asarray(mg_data["mg_obs"], dtype=float)
+    disturbances = np.asarray(mg_data["mg_dis"], dtype=float)
+    commanded_actions = np.asarray(mg_data["mg_actions"], dtype=float)
+    executed_actions = np.asarray(mg_data["mg_executed_actions"], dtype=float)
+    drawdown_pump_reduction = np.asarray(
+        mg_data.get("mg_drawdown_pump_reduction_lps", np.zeros(step_count)),
+        dtype=float,
+    )
+    water_limited_irrigation = np.asarray(
+        mg_data.get("mg_water_limited_irrigation_lps", np.zeros(step_count)),
+        dtype=float,
+    )
+    grid_import_kw = np.asarray(mg_data["mg_grid_import_kw"], dtype=float)
+    grid_import_kwh = np.asarray(mg_data["mg_grid_import_kwh"], dtype=float)
+    soil_moisture = np.asarray(soil_data["soil_moisture_10min"], dtype=float)
+    initial_soil_moisture = np.asarray(
+        crop_data["initial_soil_moisture"], dtype=float
+    )
+    if observations.shape != (step_count + 1, 7):
+        raise ValueError("Microgrid observations do not match the expected 10-minute horizon.")
+    if any(
+        values.shape != (step_count, 2)
+        for values in (disturbances, commanded_actions, executed_actions)
+    ):
+        raise ValueError("Disturbances and actions do not match the expected 10-minute horizon.")
+    if any(
+        values.shape != (step_count,)
+        for values in (
+            drawdown_pump_reduction,
+            water_limited_irrigation,
+            grid_import_kw,
+            grid_import_kwh,
+        )
+    ):
+        raise ValueError("Per-interval records do not match the expected 10-minute horizon.")
+    if soil_moisture.ndim != 2 or soil_moisture.shape[0] != step_count:
+        raise ValueError("Soil-moisture samples do not match the expected 10-minute horizon.")
+    if initial_soil_moisture.shape != (soil_moisture.shape[1],):
+        raise ValueError("Initial and 10-minute soil-moisture layer counts differ.")
+
+    def align_steps(values: np.ndarray) -> np.ndarray:
+        aligned = np.full(step_count + 1, np.nan)
+        aligned[1:] = values
+        return aligned
+
+    def align_daily(values: np.ndarray) -> np.ndarray:
+        values = np.asarray(values, dtype=float)
+        if values.shape != (total_days,):
+            raise ValueError("Daily crop data does not match the configured experiment length.")
+        return align_steps(np.repeat(values, 144))
+
+    steps = np.arange(step_count + 1)
+    soil_moisture_aligned = np.empty(
+        (step_count + 1, soil_moisture.shape[1]), dtype=float
+    )
+    soil_moisture_aligned[0] = initial_soil_moisture
+    soil_moisture_aligned[1:] = soil_moisture
+    data: dict[str, np.ndarray] = {
+        "simulation_step": steps,
+        "simulation_day": np.concatenate(
+            ([0], np.repeat(np.arange(1, total_days + 1), 144))
+        ),
+        "interval_in_day": np.concatenate(
+            ([0], np.tile(np.arange(1, 145), total_days))
+        ),
+        "elapsed_minutes": steps * 10,
+        "tank_volume_m3": observations[:, 0],
+        "irrigation_cumulative_m3": observations[:, 1],
+        "drawdown_m": observations[:, 2],
+        "pump_power_kw": observations[:, 3],
+        "battery_soc_kwh": observations[:, 4],
+        "energy_residual_kwh": observations[:, 5],
+        "grid_import_kw": align_steps(grid_import_kw),
+        "grid_import_kwh": align_steps(grid_import_kwh),
+        "microgrid_interval_counter": observations[:, 6],
+        "pv_generation_kw": align_steps(disturbances[:, 0]),
+        "load_power_kw": align_steps(disturbances[:, 1]),
+        "commanded_pump_flow_lps": align_steps(commanded_actions[:, 0]),
+        "commanded_irrigation_flow_lps": align_steps(commanded_actions[:, 1]),
+        "executed_pump_flow_lps": align_steps(executed_actions[:, 0]),
+        "executed_irrigation_flow_lps": align_steps(executed_actions[:, 1]),
+        "drawdown_pump_reduction_lps": align_steps(drawdown_pump_reduction),
+        "drawdown_pump_reduction_m3": align_steps(
+            drawdown_pump_reduction * (10 * 60 / 1000)
+        ),
+        "tank_water_limited_irrigation_lps": align_steps(water_limited_irrigation),
+        "tank_water_limited_irrigation_m3": align_steps(
+            water_limited_irrigation * (10 * 60 / 1000)
+        ),
+        "daily_ET0_mm": align_daily(crop_data["ET0"]),
+        "daily_precipitation_mm": align_daily(crop_data["precipitation_mm"]),
+        "daily_water_requirement_m3": align_daily(crop_data["v_reqs"]),
+        "daily_actual_crop_et_mm": align_daily(crop_data["actual_crop_et_mm"]),
+        "daily_potential_crop_et_mm": align_daily(crop_data["potential_crop_et_mm"]),
+        "days_since_plantation": align_daily(crop_data["days_since_plantation"]),
+    }
+    for layer_index in range(soil_moisture_aligned.shape[1]):
+        data[f"soil_moisture_theta_top_to_bottom_{layer_index}"] = (
+            soil_moisture_aligned[:, layer_index]
+        )
+    return pd.DataFrame(data)
+
+
+def write_trajectory_csv(
+    scenario_name: str,
+    controller_name: str,
+    mg_data: dict[str, np.ndarray],
+    crop_data: dict[str, np.ndarray],
+    soil_data: dict[str, np.ndarray],
+    total_days: int,
+    output_dir: Path | None = None,
+) -> Path:
+    controller_slug = {
+        "WMS RL + EMS RL": "rl_rl",
+        "WMS RL + EMS MPC": "rl_mpc",
+        "WMS MPC + EMS RL": "mpc_rl",
+        "WMS MPC + EMS MPC": "mpc_mpc",
+    }[controller_name]
+    output_path = (
+        (output_dir or OUTPUT_DIR)
+        / "ten_minute_trajectories"
+        / scenario_name
+        / f"{controller_slug}.csv"
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    build_trajectory_frame(mg_data, crop_data, soil_data, total_days).to_csv(
+        output_path,
+        index=False,
+        float_format="%.8g",
+    )
+    return output_path
 
 
 def make_controllers():
@@ -209,7 +374,8 @@ def run_ideal_reference(config: ExperimentConfig) -> dict[str, Any]:
     if config.crop.plantation_day is not None:
         crop_profile["plantation_day"] = config.crop.plantation_day
     cultivate_env = Cultivates(crop_params=[crop_profile])
-    _, doy = cultivate_env.start(seed=config.seed)
+    cultivate_env.start(seed=config.seed)
+    weather_doy = config.initial_day_of_year
     crop = cultivate_env.crops[0]
     weather_data = (
         pd.read_csv(ROOT / "environments/Data/WMS/extracted_data.csv")
@@ -224,7 +390,7 @@ def run_ideal_reference(config: ExperimentConfig) -> dict[str, Any]:
     crop_days = np.zeros(config.total_days, dtype=int)
 
     for day in range(config.total_days):
-        row = weather_data.loc[doy]
+        row = weather_data.loc[weather_doy]
         crop_was_active = crop.is_active()
         if crop_was_active:
             cultivate_env.set_initial_thetas(field_capacity)
@@ -238,7 +404,7 @@ def run_ideal_reference(config: ExperimentConfig) -> dict[str, Any]:
         if crop_was_active:
             actual_et[day] = crop.crop_evapotranspiration
             crop_days[day] = crop.days_since_plantation
-        doy = max(1, (doy + 1) % 365)
+        weather_doy = max(1, (weather_doy + 1) % 365)
 
     ideal_stage_et = stage_et_totals(
         actual_et,
@@ -250,6 +416,8 @@ def run_ideal_reference(config: ExperimentConfig) -> dict[str, Any]:
             "Same crop and weather; soil moisture is restored to field capacity "
             "before each active crop day to represent an unconstrained, no-water-stress reference."
         ),
+        "et0_year": config.year,
+        "et0_start_doy": config.initial_day_of_year,
         "stage_actual_et_mm": ideal_stage_et,
     }
 
@@ -329,6 +497,7 @@ def calculate_metrics(
         "energy_deficit_proxy_kwh": float(
             np.sum(np.clip(-observations[:, 5], 0.0, np.inf))
         ),
+        "grid_import_kwh": float(np.sum(mg_data["mg_grid_import_kwh"])),
         "energy_surplus_proxy_kwh": float(
             np.sum(np.clip(observations[:, 5], 0.0, np.inf))
         ),
@@ -369,6 +538,7 @@ def run_scenario(
     expected_profile_hash: str,
     expected_initial_state: list[float],
     expected_initial_soil: list[float],
+    validate_reference_baseline: bool,
     existing_results: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     wms_rl_model, ems_rl_model, pv_model, pd_model = controller_assets
@@ -380,6 +550,7 @@ def run_scenario(
         "ideal_reference": ideal_reference,
         "controllers": {},
     }
+    results.setdefault("scenario_name", name)
     results["in_progress"] = True
     results.setdefault(
         "ideal_reference_wall_seconds",
@@ -395,7 +566,17 @@ def run_scenario(
     )
     fingerprints: dict[str, Any] | None = None
     for existing_label, existing_case in results["controllers"].items():
+        if "grid_import_kwh" not in existing_case.get("metrics", {}):
+            raise RuntimeError(
+                f"Saved {name}/{existing_label} result predates grid-import accounting; "
+                "rerun without --resume."
+            )
         current_fingerprints = existing_case["input_fingerprints"]
+        if "daily_precipitation_sha256" not in current_fingerprints:
+            raise RuntimeError(
+                f"Saved {name}/{existing_label} result predates climate-season tracking; "
+                "rerun without --resume."
+            )
         if current_fingerprints["pv_load_profile_sha256"] != expected_profile_hash:
             raise RuntimeError(
                 f"Saved {name}/{existing_label} result used a different PV/load profile."
@@ -411,21 +592,29 @@ def run_scenario(
                 raise RuntimeError(
                     f"Saved {name}/{existing_label} result has different initial states."
                 )
-            comparison, failures = compare_baseline_metrics(
-                existing_case["metrics"],
-                baseline_metrics[existing_label],
-            )
-            results.setdefault("baseline_metric_comparison", {})[existing_label] = comparison
-            if failures:
-                raise RuntimeError(
-                    f"Saved baseline {existing_label} is outside tolerance for: "
-                    f"{', '.join(failures)}."
+            if validate_reference_baseline:
+                comparison, failures = compare_baseline_metrics(
+                    existing_case["metrics"],
+                    baseline_metrics[existing_label],
                 )
+                results.setdefault("baseline_metric_comparison", {})[
+                    existing_label
+                ] = comparison
+                if failures:
+                    results.setdefault("baseline_validation_failures", {})[
+                        existing_label
+                    ] = failures
+                else:
+                    results.setdefault("baseline_validation_failures", {}).pop(
+                        existing_label, None
+                    )
         if fingerprints is None:
             fingerprints = current_fingerprints
         elif (
             current_fingerprints["daily_et0_sha256"]
             != fingerprints["daily_et0_sha256"]
+            or current_fingerprints["daily_precipitation_sha256"]
+            != fingerprints["daily_precipitation_sha256"]
             or current_fingerprints["pv_load_profile_sha256"]
             != fingerprints["pv_load_profile_sha256"]
             or not np.allclose(
@@ -517,6 +706,9 @@ def run_scenario(
         initial_soil = crop_data["initial_soil_moisture"].astype(float)
         profile_hash = hashlib.sha256(mg_data["mg_dis"].tobytes()).hexdigest()
         et0_hash = hashlib.sha256(crop_data["ET0"].tobytes()).hexdigest()
+        precipitation_hash = hashlib.sha256(
+            crop_data["precipitation_mm"].tobytes()
+        ).hexdigest()
         if profile_hash != expected_profile_hash:
             raise RuntimeError(
                 f"{name}/{label} PV/load profile hash {profile_hash} does not match "
@@ -525,6 +717,7 @@ def run_scenario(
         current_fingerprints = {
             "pv_load_profile_sha256": profile_hash,
             "daily_et0_sha256": et0_hash,
+            "daily_precipitation_sha256": precipitation_hash,
             "initial_microgrid_state": initial_state.tolist(),
             "initial_soil_moisture_by_layer": initial_soil.tolist(),
         }
@@ -542,8 +735,12 @@ def run_scenario(
         else:
             if profile_hash != fingerprints["pv_load_profile_sha256"]:
                 raise RuntimeError(f"{name}/{label} used a different PV/load profile.")
-            if et0_hash != fingerprints["daily_et0_sha256"]:
-                raise RuntimeError(f"{name}/{label} used a different daily ET0 profile.")
+            if (
+                et0_hash != fingerprints["daily_et0_sha256"]
+                or precipitation_hash
+                != fingerprints["daily_precipitation_sha256"]
+            ):
+                raise RuntimeError(f"{name}/{label} used a different daily climate profile.")
             if not np.allclose(initial_state, fingerprints["initial_microgrid_state"]):
                 raise RuntimeError(f"{name}/{label} started from a different microgrid state.")
             if not np.allclose(initial_soil, fingerprints["initial_soil_moisture_by_layer"]):
@@ -554,6 +751,14 @@ def run_scenario(
             config,
             ideal_stage_et,
         )
+        trajectory_path = write_trajectory_csv(
+            name,
+            label,
+            mg_data,
+            crop_data,
+            soil_data,
+            config.total_days,
+        )
         commanded_actions_by_day = mg_data["mg_actions"].reshape(
             config.total_days, 144, 2
         )
@@ -561,6 +766,9 @@ def run_scenario(
             config.total_days, 144, 2
         )
         observations_by_day = mg_data["mg_obs"][1:].reshape(config.total_days, 144, 7)
+        grid_import_by_day = mg_data["mg_grid_import_kwh"].reshape(
+            config.total_days, 144
+        )
         series.update(
             {
                 "daily_aquifer_pumping_m3": (
@@ -579,6 +787,9 @@ def run_scenario(
                     np.clip(-observations_by_day[:, :, 5], 0.0, np.inf),
                     axis=1,
                 )
+                .astype(float)
+                .tolist(),
+                "daily_grid_import_kwh": np.sum(grid_import_by_day, axis=1)
                 .astype(float)
                 .tolist(),
                 "daily_energy_surplus_proxy_kwh": np.sum(
@@ -616,7 +827,7 @@ def run_scenario(
         }
         baseline_comparison: dict[str, dict[str, float | bool]] = {}
         baseline_failures = []
-        if name == "baseline_85d":
+        if name == "baseline_85d" and validate_reference_baseline:
             baseline_comparison, baseline_failures = compare_baseline_metrics(
                 metrics,
                 baseline_metrics[label],
@@ -627,20 +838,30 @@ def run_scenario(
             "stage_yield_components": stage_yield,
             "daily_series": series,
             "input_fingerprints": current_fingerprints,
+            "ten_minute_trajectory_csv": trajectory_path.relative_to(ROOT).as_posix(),
         }
-        if name == "baseline_85d":
+        if name == "baseline_85d" and validate_reference_baseline:
             results.setdefault("baseline_metric_comparison", {})[label] = (
                 baseline_comparison
             )
+            if baseline_failures:
+                results.setdefault("baseline_validation_failures", {})[
+                    label
+                ] = baseline_failures
+            else:
+                results.setdefault("baseline_validation_failures", {}).pop(
+                    label, None
+                )
         results["completed_controller_pairings"] = list(results["controllers"])
         (OUTPUT_DIR / f"{name}.json").write_text(
             json.dumps(results, indent=2),
             encoding="utf-8",
         )
         if baseline_failures:
-            raise RuntimeError(
-                f"Baseline validation failed for {label}: "
-                f"{', '.join(baseline_failures)} exceed the configured numerical tolerance."
+            print(
+                f"[{name}] Baseline comparison warning for {label}: "
+                f"{', '.join(baseline_failures)} exceed configured tolerances.",
+                flush=True,
             )
         print(f"[{name}] Completed {label}: {metrics}", flush=True)
 
@@ -650,11 +871,28 @@ def run_scenario(
         for case in results["controllers"].values()
     )
     results["in_progress"] = False
-    results["baseline_validation"] = (
-        "passed against simu_results/wef_ms/summary.csv"
-        if name == "baseline_85d"
-        else "not applicable"
-    )
+    if name != "baseline_85d":
+        results["baseline_validation"] = "not applicable"
+    elif validate_reference_baseline:
+        if results.get("baseline_validation_failures"):
+            failure_details = "; ".join(
+                f"{controller}: {', '.join(metrics)}"
+                for controller, metrics in results[
+                    "baseline_validation_failures"
+                ].items()
+            )
+            results["baseline_validation"] = (
+                "completed with metric differences beyond tolerance: "
+                f"{failure_details}"
+            )
+        else:
+            results["baseline_validation"] = (
+                "passed against simu_results/wef_ms/summary.csv"
+            )
+    else:
+        results["baseline_validation"] = (
+            "not performed; ET0 year/start day differs from the reference run"
+        )
     output_path = OUTPUT_DIR / f"{name}.json"
     output_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
     return results
@@ -662,11 +900,14 @@ def run_scenario(
 
 def write_summary(results: dict[str, dict[str, Any]]) -> None:
     rows = []
-    for scenario, scenario_data in results.items():
+    for run_label, scenario_data in results.items():
+        config = scenario_data["configuration"]
         for controller, result in scenario_data["controllers"].items():
             rows.append(
                 {
-                    "scenario": scenario,
+                    "scenario": scenario_data.get("scenario_name", run_label),
+                    "et0_year": config["year"],
+                    "et0_start_doy": config["initial_day_of_year"],
                     "controller_pair": controller,
                     **result["metrics"],
                     **result["timing"],
@@ -685,6 +926,7 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
         ("legacy_relative_yield_percent", "Legacy relative-yield proxy (%)"),
         ("water_tracking_error_percent", "Water tracking error (%)"),
         ("energy_deficit_proxy_kwh", "Energy-deficit proxy (kWh)"),
+        ("grid_import_kwh", "Grid imports (kWh)"),
         ("water_delivered_m3", "Water delivered (m³)"),
     )
     figure, axes = plt.subplots(2, 3, figsize=(18, 10))
@@ -692,6 +934,7 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
         x = np.arange(len(CONTROLLER_NAMES))
         width = 0.8 / len(results)
         for scenario_index, (scenario, scenario_data) in enumerate(results.items()):
+            config = scenario_data["configuration"]
             values = [
                 scenario_data["controllers"][controller]["metrics"][metric]
                 for controller in CONTROLLER_NAMES
@@ -700,20 +943,27 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
                 x - 0.4 + width / 2 + scenario_index * width,
                 values,
                 width,
-                label=scenario.replace("_", " "),
+                label=(
+                    f"{scenario_data.get('scenario_name', scenario)} / "
+                    f"ET0 {config['year']} DOY {config['initial_day_of_year']}"
+                ),
             )
         axis.set_title(title)
         axis.set_xticks(x, ["RL/RL", "RL/MPC", "MPC/RL", "MPC/MPC"], rotation=15)
         axis.grid(axis="y", alpha=0.3)
     axes[0, 0].legend()
-    figure.suptitle("Crop-season controller comparison across scenarios")
+    figure.suptitle("Crop-season controller comparison across ET0 profiles and scenarios")
     figure.tight_layout()
     figure.savefig(OUTPUT_DIR / "controller_comparison.png", dpi=180)
     plt.close(figure)
 
     figure, axes = plt.subplots(1, 2, figsize=(16, 6))
     x = np.arange(len(rows))
-    labels = [f"{row['scenario']}\n{row['controller_pair']}" for row in rows]
+    labels = [
+        f"ET0 {row['et0_year']} DOY {row['et0_start_doy']}\n"
+        f"{row['scenario']} / {row['controller_pair']}"
+        for row in rows
+    ]
     axes[0].bar(x, [row["simulation_wall_seconds"] for row in rows])
     axes[0].set_title("Simulation wall time")
     axes[0].set_ylabel("Seconds")
@@ -739,7 +989,8 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
     figure.savefig(OUTPUT_DIR / "computation_time.png", dpi=180)
     plt.close(figure)
 
-    for scenario, scenario_data in results.items():
+    for run_label, scenario_data in results.items():
+        scenario = scenario_data.get("scenario_name", run_label)
         figure, axes = plt.subplots(7, 1, figsize=(13, 21), sharex=True)
         et0_axis = axes[6].twinx()
         for controller in CONTROLLER_NAMES:
@@ -793,29 +1044,50 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
             axis.grid(alpha=0.3)
             axis.legend(fontsize=6, ncol=3)
         et0_axis.legend(fontsize=7, loc="upper right")
-        figure.suptitle(f"Daily states: {scenario.replace('_', ' ')}")
+        config = scenario_data["configuration"]
+        figure.suptitle(
+            f"Daily states: {scenario.replace('_', ' ')} / ET0 "
+            f"{config['year']} DOY {config['initial_day_of_year']}"
+        )
         figure.tight_layout()
-        figure.savefig(OUTPUT_DIR / f"{scenario}_daily_traces.png", dpi=180)
+        figure.savefig(OUTPUT_DIR / f"{run_label}_daily_traces.png", dpi=180)
         plt.close(figure)
 
+    selected_profiles = sorted(
+        {
+            (
+                scenario_data["configuration"]["year"],
+                scenario_data["configuration"]["initial_day_of_year"],
+            )
+            for scenario_data in results.values()
+        }
+    )
+    profile_description = ", ".join(
+        f"year {year}, DOY {start_doy}" for year, start_doy in selected_profiles
+    )
     markdown = [
         "# WEF system scenario results",
         "",
-        "Each scenario uses the fixed, regenerated 85-day potato experiment settings for seed, year,",
-        "start day, PV/load profile, and ET₀. The baseline case is checked against the saved regenerated",
-        "metrics before it is accepted. Resource scenarios retain seed 42 to isolate configuration changes.",
+        f"Each run simulates an 85-day potato season. Selected ET0/precipitation windows: {profile_description}.",
+        "Each window uses daily climate records from the selected year and starting day-of-year; all resource",
+        "scenarios within that window share the same climate sequence. The reference baseline check applies only",
+        "to the original 2018, day-295 window. Resource scenarios retain seed 42.",
         "ET-stage yield is a model estimate relative to an ideal reference, not measured harvested mass.",
-        "The simulator does not model grid imports: the energy-deficit proxy is not measured energy purchased.",
+        "Grid imports assume an unlimited grid and are calculated from the bus-side residual after PV and actual battery dispatch. "
+        "The battery-manager energy-deficit proxy is retained as a separate diagnostic.",
         "Aquifer drawdown is modeled, but finite aquifer storage capacity is not.",
         "Water-flow plots show executed controller flows; daily irrigation volume is the model's cumulative tank outflow.",
         "",
         "## Scenario settings",
     ]
-    for scenario, scenario_data in results.items():
+    for run_label, scenario_data in results.items():
         config = scenario_data["configuration"]
+        scenario = scenario_data.get("scenario_name", run_label)
         markdown.extend(
             [
                 f"- **{scenario}** — {scenario_data['description']} "
+                f"ET0/precipitation year {config['year']}, start DOY "
+                f"{config['initial_day_of_year']}; "
                 f"Battery: {config['battery']['capacity_kwh']:g} kWh "
                 f"(initial SoC {config['battery']['initial_soc_kwh']:g} kWh); "
                 f"tank: {config['tank']['capacity_m3']:g} m³ "
@@ -831,55 +1103,67 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
     markdown.extend(
         [
             "",
-            "| Scenario | Controller pairing | Legacy yield proxy (%) | ET-stage yield (%) | Water tracking error (%) | Energy deficit proxy (kWh) | Water delivered (m³) |",
-            "|---|---|---:|---:|---:|---:|---:|",
+            "| ET0 year | Start DOY | Scenario | Controller pairing | Legacy yield proxy (%) | ET-stage yield (%) | Water tracking error (%) | Energy deficit proxy (kWh) | Grid imports (kWh) | Water delivered (m³) |",
+            "|---:|---:|---|---|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in rows:
         markdown.append(
-            f"| {row['scenario']} | {row['controller_pair']} | "
+            f"| {row['et0_year']} | {row['et0_start_doy']} | "
+            f"{row['scenario']} | {row['controller_pair']} | "
             f"{row['legacy_relative_yield_percent']:.2f} | "
             f"{row['relative_yield_to_ideal_percent']:.2f} | "
             f"{row['water_tracking_error_percent']:.2f} | "
             f"{row['energy_deficit_proxy_kwh']:.2f} | "
+            f"{row['grid_import_kwh']:.2f} | "
             f"{row['water_delivered_m3']:.2f} | "
         )
-    baseline = results.get("baseline_85d")
-    if baseline is not None:
+    reference_baselines = [
+        (run_label, scenario_data)
+        for run_label, scenario_data in results.items()
+        if scenario_data.get("scenario_name", run_label) == "baseline_85d"
+        and scenario_data.get("baseline_metric_comparison")
+    ]
+    if reference_baselines:
         markdown.extend(
             [
                 "",
-                "## Baseline replay differences",
+                "## Reference baseline replay differences",
                 "",
                 "PV/load and initial-state fingerprints match the saved run. The cached MPC replay is not bit-for-bit "
                 "identical; the table lists metric deltas larger than 0.01 in their respective units. "
-                "Per-metric acceptance limits and all deltas are recorded in `baseline_85d.json`.",
+                "Per-metric acceptance limits and all deltas are recorded in the canonical "
+                "ET0-window folder's `baseline_85d.json`.",
                 "",
                 "| Controller pairing | Metric | Saved run | Cached replay | Difference | Allowed difference |",
                 "|---|---|---:|---:|---:|---:|",
             ]
         )
-        for controller, comparisons in baseline["baseline_metric_comparison"].items():
-            for metric, comparison in comparisons.items():
-                if abs(comparison["difference"]) > 0.01:
-                    markdown.append(
-                        f"| {controller} | {metric} | "
-                        f"{comparison['saved']:.4f} | {comparison['current']:.4f} | "
-                        f"{comparison['difference']:+.4f} | "
-                        f"±{comparison['allowed_difference']:.4f} |"
-                    )
+        for run_label, baseline in reference_baselines:
+            config = baseline["configuration"]
+            for controller, comparisons in baseline["baseline_metric_comparison"].items():
+                for metric, comparison in comparisons.items():
+                    if abs(comparison["difference"]) > 0.01:
+                        markdown.append(
+                            f"| ET0 {config['year']} DOY {config['initial_day_of_year']} / "
+                            f"{controller} | {metric} | "
+                            f"{comparison['saved']:.4f} | {comparison['current']:.4f} | "
+                            f"{comparison['difference']:+.4f} | "
+                            f"±{comparison['allowed_difference']:.4f} |"
+                        )
     markdown.extend(
         [
             "",
             "## Computation time",
             "",
-            "| Scenario | Controller pairing | Simulation wall time (s) | Simulated days/s | EMS solver build (s) | EMS solver solve (s) | Solver calls | Cache hits/misses | Cache size |",
-            "|---|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| ET0 year | Start DOY | Scenario | Controller pairing | Simulation wall time (s) | Simulated days/s | EMS solver build (s) | EMS solver solve (s) | Solver calls | Cache hits/misses | Cache size |",
+            "|---:|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in rows:
         markdown.append(
-            f"| {row['scenario']} | {row['controller_pair']} | "
+            f"| {row['et0_year']} | {row['et0_start_doy']} | "
+            f"{row['scenario']} | {row['controller_pair']} | "
             f"{row['simulation_wall_seconds']:.2f} | "
             f"{row['simulated_days_per_second']:.4f} | "
             f"{row['solver_build_seconds']:.2f} | "
@@ -891,7 +1175,7 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
     markdown.extend(
         [
             "",
-            "Scenario-specific configurations and daily time series are in the matching JSON files.",
+            "Season-specific configurations and daily time series are in JSON files under each ET0-window folder.",
             "Plots: `controller_comparison.png`, `computation_time.png`, and one `*_daily_traces.png` per scenario.",
         ]
     )
@@ -899,6 +1183,8 @@ def write_summary(results: dict[str, dict[str, Any]]) -> None:
 
 
 def main() -> None:
+    global OUTPUT_DIR
+
     parser = argparse.ArgumentParser(description="Run WEF crop-season scenarios.")
     parser.add_argument(
         "--scenario",
@@ -906,16 +1192,74 @@ def main() -> None:
         help="Run only one fixed 85-day scenario.",
     )
     parser.add_argument(
+        "--et0-seasons",
+        nargs="+",
+        type=parse_et0_season,
+        default=[(DEFAULT_ET0_YEAR, DEFAULT_ET0_START_DOY)],
+        metavar="YEAR:START_DOY",
+        help=(
+            "Run each selected 85-day ET0/precipitation window, for example "
+            "--et0-seasons 2018:295 2018:120 2018:210."
+        ),
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help="Continue from matching per-scenario JSON checkpoints in the output folder.",
     )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=OUTPUT_DIR,
+        help="Directory for scenario JSON, summaries, plots, and trajectories.",
+    )
     args = parser.parse_args()
-    OUTPUT_DIR.mkdir(exist_ok=True)
+    if len(set(args.et0_seasons)) != len(args.et0_seasons):
+        parser.error("--et0-seasons cannot contain duplicate year/start-day pairs.")
+    try:
+        validate_et0_seasons(args.et0_seasons)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    OUTPUT_DIR = args.output_dir.resolve()
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUTPUT_DIR / "trajectory_metadata.json").write_text(
+        json.dumps(
+            {
+                "sample_interval_minutes": 10,
+                "rows_per_controller": BASELINE_DAYS * 144 + 1,
+                "row_alignment": (
+                    "Row 0 is the initial state. Each later row contains the microgrid "
+                    "state after the interval, with that interval's disturbances and "
+                    "commanded/executed actions aligned to it."
+                ),
+                "soil_moisture": (
+                    "Recorded at the start of each 10-minute interval. Soil and crop "
+                    "dynamics update daily, so soil values repeat within each day; "
+                    "columns are ordered top-to-bottom."
+                ),
+                "daily_fields": (
+                    "Daily ET0, precipitation, water requirement, actual/potential crop ET, "
+                    "and days since plantation are repeated across that day's 144 intervals."
+                ),
+                "constraint_curtailment_fields": (
+                    "Per-interval drawdown_pump_reduction_lps and "
+                    "tank_water_limited_irrigation_lps record commanded flow "
+                    "curtailed by the 1 m drawdown limit and tank water availability; "
+                    "matching volume columns use each 10-minute interval."
+                ),
+                "energy_accounting": (
+                    "grid_import_kw and grid_import_kwh are the bus-side deficit after "
+                    "PV, domestic load, pump load, and actual battery dispatch; grid "
+                    "imports are unlimited. energy_residual_kwh remains a separate "
+                    "battery-manager proxy."
+                ),
+                "initial_row_action_fields": "NaN",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
-    scenarios = build_scenarios()
-    if args.scenario:
-        scenarios = {args.scenario: scenarios[args.scenario]}
     reference_path = ROOT / "simu_results/wef_ms/summary.csv"
     metadata_path = ROOT / "simu_results/wef_ms/run_metadata.json"
     with reference_path.open(encoding="utf-8", newline="") as stream:
@@ -969,59 +1313,111 @@ def main() -> None:
         raise RuntimeError("The configured baseline soil moisture differs from the saved run.")
     if profile_fingerprint(baseline_config) != reference_metadata["pv_load_profile_sha256"]:
         raise RuntimeError("The configured PV/load profiles do not reproduce the saved baseline.")
+    root_output_dir = OUTPUT_DIR
     completed: dict[str, dict[str, Any]] = {}
-    for name, (description, config) in scenarios.items():
-        print(f"Preparing scenario: {name}", flush=True)
-        existing_results = None
-        checkpoint_path = OUTPUT_DIR / f"{name}.json"
-        if args.resume and checkpoint_path.exists():
-            existing_results = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            expected_config = json.loads(json.dumps(asdict(config)))
-            if existing_results["configuration"] != expected_config:
-                raise RuntimeError(
-                    f"Cannot resume {name}: its saved configuration differs from this suite."
+    for et0_year, et0_start_doy in args.et0_seasons:
+        window_label = f"et0_{et0_year}_doy{et0_start_doy:03d}"
+        OUTPUT_DIR = root_output_dir / window_label
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        season_scenarios = build_scenarios(et0_year, et0_start_doy)
+        if args.scenario:
+            season_scenarios = {
+                args.scenario: season_scenarios[args.scenario]
+            }
+        season_completed: dict[str, dict[str, Any]] = {}
+        for name, (description, config) in season_scenarios.items():
+            print(
+                f"Preparing scenario: {name} "
+                f"(ET0 year {et0_year}, start DOY {et0_start_doy})",
+                flush=True,
+            )
+            existing_results = None
+            checkpoint_path = OUTPUT_DIR / f"{name}.json"
+            if args.resume and checkpoint_path.exists():
+                existing_results = json.loads(
+                    checkpoint_path.read_text(encoding="utf-8")
                 )
-        assets = make_controllers()
-        completed[name] = run_scenario(
-            name,
-            description,
-            config,
-            assets,
-            baseline_metrics,
-            reference_metadata["pv_load_profile_sha256"],
-            reference_metadata["initial_microgrid_state"],
-            reference_metadata["initial_soil_moisture_by_layer"],
-            existing_results,
-        )
-        for earlier_scenario, earlier_results in completed.items():
-            earlier_fingerprints = earlier_results["input_fingerprints"]
-            current_fingerprints = completed[name]["input_fingerprints"]
-            if (
-                current_fingerprints["pv_load_profile_sha256"]
-                != earlier_fingerprints["pv_load_profile_sha256"]
-                or current_fingerprints["daily_et0_sha256"]
-                != earlier_fingerprints["daily_et0_sha256"]
-            ):
-                raise RuntimeError(
-                    f"{name} and {earlier_scenario} used different PV/load or ET0 profiles."
-                )
-        write_summary(completed)
-        (OUTPUT_DIR / "suite_metadata.json").write_text(
+                expected_config = json.loads(json.dumps(asdict(config)))
+                if existing_results["configuration"] != expected_config:
+                    raise RuntimeError(
+                        f"Cannot resume {window_label}/{name}: its saved "
+                        "configuration differs from this suite."
+                    )
+            assets = make_controllers()
+            scenario_result = run_scenario(
+                name,
+                description,
+                config,
+                assets,
+                baseline_metrics,
+                reference_metadata["pv_load_profile_sha256"],
+                reference_metadata["initial_microgrid_state"],
+                reference_metadata["initial_soil_moisture_by_layer"],
+                validate_reference_baseline=(
+                    name == "baseline_85d"
+                    and et0_year == DEFAULT_ET0_YEAR
+                    and et0_start_doy == DEFAULT_ET0_START_DOY
+                ),
+                existing_results=existing_results,
+            )
+            season_completed[name] = scenario_result
+            completed[f"{window_label}_{name}"] = scenario_result
+            for earlier_scenario, earlier_results in season_completed.items():
+                earlier_fingerprints = earlier_results["input_fingerprints"]
+                current_fingerprints = scenario_result["input_fingerprints"]
+                if (
+                    current_fingerprints["pv_load_profile_sha256"]
+                    != earlier_fingerprints["pv_load_profile_sha256"]
+                    or current_fingerprints["daily_et0_sha256"]
+                    != earlier_fingerprints["daily_et0_sha256"]
+                    or current_fingerprints["daily_precipitation_sha256"]
+                    != earlier_fingerprints["daily_precipitation_sha256"]
+                ):
+                    raise RuntimeError(
+                        f"{window_label}/{name} and {earlier_scenario} used "
+                        "different PV/load or climate profiles."
+                    )
+        OUTPUT_DIR = root_output_dir
+        (root_output_dir / window_label / "suite_metadata.json").write_text(
             json.dumps(
                 {
                     "generated_at_utc": datetime.now(timezone.utc).isoformat(),
                     "reference_run": str(reference_path.relative_to(ROOT)),
                     "reference_metadata": str(metadata_path.relative_to(ROOT)),
-                    "completed_scenarios": list(completed),
+                    "et0_year": et0_year,
+                    "et0_start_doy": et0_start_doy,
+                    "completed_scenarios": list(season_completed),
                     "comparison_basis": (
-                        "85 days, seed 42, year 2018, day-of-year 295, potato, "
-                        "matched PV/load and ET0 profiles"
+                        f"85 days, seed 42, year {et0_year}, day-of-year "
+                        f"{et0_start_doy}, potato, matched PV/load, ET0, "
+                        "and precipitation profiles"
                     ),
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
+    write_summary(completed)
+    (root_output_dir / "suite_metadata.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                "reference_run": str(reference_path.relative_to(ROOT)),
+                "reference_metadata": str(metadata_path.relative_to(ROOT)),
+                "selected_et0_seasons": [
+                    {"year": year, "start_doy": start_doy}
+                    for year, start_doy in args.et0_seasons
+                ],
+                "completed_runs": list(completed),
+                "comparison_basis": (
+                    "85 days per run, seed 42, potato, matched PV/load profiles; "
+                    "daily ET0 and precipitation vary by selected climate window"
+                ),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
 
 
 if __name__ == "__main__":

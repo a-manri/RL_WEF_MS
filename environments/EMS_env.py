@@ -105,7 +105,7 @@ class MicrogridEnv(gym.Env):
         drawdowns = [0.0 for _ in range(self.micro_grid.n_crops)]
 
         pbats = [0.0 for _ in range(self.micro_grid.n_crops)]
-        dqs=[np.array([0]) for _ in range(self.micro_grid.n_crops)]
+        dqs=[np.array([], dtype=float) for _ in range(self.micro_grid.n_crops)]
         e_residual = 0.0
 
         self.V_refs = [20.0 * np.random.rand() for _ in range(self.micro_grid.n_crops)]

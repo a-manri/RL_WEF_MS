@@ -11,7 +11,7 @@ from matplotlib.lines import Line2D
 
 
 ROOT = Path(__file__).resolve().parent
-RESULTS_DIR = ROOT / "ewms_85d_scenarios"
+RESULTS_DIR = ROOT / "ewms_85d_capacity_scenarios"
 OUTPUT_DIR = RESULTS_DIR / "constraint_audit"
 SCENARIOS = ("baseline_85d", "constrained_resources", "stress_test")
 CONTROLLER_SHORT_NAMES = {

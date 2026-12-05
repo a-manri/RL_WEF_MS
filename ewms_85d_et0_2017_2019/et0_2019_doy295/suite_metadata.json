@@ -1,0 +1,13 @@
+{
+  "generated_at_utc": "2026-12-03T14:55:57.540388+00:00",
+  "reference_run": "simu_results\\wef_ms\\summary.csv",
+  "reference_metadata": "simu_results\\wef_ms\\run_metadata.json",
+  "et0_year": 2019,
+  "et0_start_doy": 295,
+  "completed_scenarios": [
+    "baseline_85d",
+    "constrained_resources",
+    "stress_test"
+  ],
+  "comparison_basis": "85 days, seed 42, year 2019, day-of-year 295, potato, matched PV/load, ET0, and precipitation profiles"
+}

@@ -172,8 +172,9 @@ if run:
             "finite_storage_capacity_modeled": False,
         },
         "energy_purchase_note": (
-            "The simulator does not model grid imports. Negative energy residual is "
-            "reported as an energy-deficit proxy, not measured energy purchased."
+            "Grid imports assume an unlimited grid and are calculated from the bus-side "
+            "residual after PV and actual battery dispatch. Negative battery-manager "
+            "energy residual remains a separate deficit proxy."
         ),
         "yield_metric_note": (
             "The 85-day relative-yield proxy is a geometric mean of daily Ky/Ks "
@@ -188,6 +189,7 @@ if run:
 
 energy_deficit = []
 energy_surplus = []
+grid_imports = []
 net_energy = []
 net_energy_residual = []
 ref_tracking_error = []
@@ -215,6 +217,7 @@ for idx, name in enumerate(simu_names):
     energy_residual = mg_obs[1:, 5]
     energy_deficit.append(float(-np.minimum(energy_residual, 0).sum()))
     energy_surplus.append(float(np.maximum(energy_residual, 0).sum()))
+    grid_imports.append(float(np.sum(mg_data["mg_grid_import_kwh"])))
     
     mg_obs_144 = mg_data["end_of_day_samples"]
     v_reqs = crop_data["v_reqs"]
@@ -307,7 +310,8 @@ for i, name in enumerate(simu_names):
     print(f"Simulation Case: {name.upper()}")
     print(f"  - Relative Yield: {relative_yields[i]*100:.2f} %")
     print(f"  - Water Usage: {water_usages[i]:.2f} m3")
-    print(f"  - Energy Deficit Proxy (not grid purchases): {energy_deficit[i]:.2f} kWh")
+    print(f"  - Grid Imports: {grid_imports[i]:.2f} kWh")
+    print(f"  - Energy Deficit Proxy: {energy_deficit[i]:.2f} kWh")
     print(f"  - Energy Surplus Proxy: {energy_surplus[i]:.2f} kWh")
     print(f"  - Net Electrical Energy: {net_energy[i]:.2f} kWh")
     print(f"  - Reference Tracking Error: {ref_tracking_error[i]:.2f} %")
@@ -324,6 +328,7 @@ for idx, name in enumerate(simu_names):
         "water_usage_m3": float(water_usages[idx]),
         "water_requirement_m3": float(water_ref[idx]),
         "reference_tracking_error_percent": float(ref_tracking_error[idx]),
+        "grid_import_kwh": float(grid_imports[idx]),
         "energy_deficit_proxy_kwh": float(energy_deficit[idx]),
         "energy_surplus_proxy_kwh": float(energy_surplus[idx]),
         "net_electrical_energy_kwh": float(net_energy[idx]),
@@ -341,7 +346,8 @@ with open(os.path.join(path, "summary.txt"), "w", encoding="utf-8") as f:
         f.write(f"Simulation Case: {name.upper()}\n")
         f.write(f"  - Relative Yield: {relative_yields[i]*100:.2f} %\n")
         f.write(f"  - Water Usage: {water_usages[i]:.2f} m3\n")
-        f.write(f"  - Energy Deficit Proxy (not grid purchases): {energy_deficit[i]:.2f} kWh\n")
+        f.write(f"  - Grid Imports: {grid_imports[i]:.2f} kWh\n")
+        f.write(f"  - Energy Deficit Proxy: {energy_deficit[i]:.2f} kWh\n")
         f.write(f"  - Energy Surplus Proxy: {energy_surplus[i]:.2f} kWh\n")
         f.write(f"  - Net Electrical Energy: {net_energy[i]:.2f} kWh\n")
         f.write(f"  - Reference Tracking Error: {ref_tracking_error[i]:.2f} %\n")
@@ -395,7 +401,7 @@ plt.tight_layout()
 plt.grid(axis='y', alpha=0.75)
 plt.savefig(path + "water_usages.png", dpi=300)
 
-# Plot energy deficit and surplus proxies; grid purchases are not modeled.
+# Plot battery-manager deficit proxy separately from bus-side grid imports.
 plt.figure(figsize=(8, 4))
 plt.grid(axis='y', alpha=0.75)
 plt.bar(simu_names2, energy_deficit, color=colors[:len(simu_names)])
@@ -403,6 +409,14 @@ plt.ylabel('Energy Deficit Proxy [kWh]', fontsize=12)
 plt.xticks(rotation=45)
 plt.tight_layout()
 plt.savefig(path + "energy_deficit_proxy.png", dpi=300)
+
+plt.figure(figsize=(8, 4))
+plt.grid(axis='y', alpha=0.75)
+plt.bar(simu_names2, grid_imports, color=colors[:len(simu_names)])
+plt.ylabel('Grid Imports [kWh]', fontsize=12)
+plt.xticks(rotation=45)
+plt.tight_layout()
+plt.savefig(path + "grid_imports.png", dpi=300)
 plt.savefig(path + "energy_purchased.png", dpi=300)
 
 plt.figure(figsize=(8, 4))

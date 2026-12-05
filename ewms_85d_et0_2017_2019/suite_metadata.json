@@ -1,0 +1,31 @@
+{
+  "generated_at_utc": "2026-12-03T14:56:04.258776+00:00",
+  "reference_run": "simu_results\\wef_ms\\summary.csv",
+  "reference_metadata": "simu_results\\wef_ms\\run_metadata.json",
+  "selected_et0_seasons": [
+    {
+      "year": 2017,
+      "start_doy": 295
+    },
+    {
+      "year": 2018,
+      "start_doy": 295
+    },
+    {
+      "year": 2019,
+      "start_doy": 295
+    }
+  ],
+  "completed_runs": [
+    "et0_2017_doy295_baseline_85d",
+    "et0_2017_doy295_constrained_resources",
+    "et0_2017_doy295_stress_test",
+    "et0_2018_doy295_baseline_85d",
+    "et0_2018_doy295_constrained_resources",
+    "et0_2018_doy295_stress_test",
+    "et0_2019_doy295_baseline_85d",
+    "et0_2019_doy295_constrained_resources",
+    "et0_2019_doy295_stress_test"
+  ],
+  "comparison_basis": "85 days per run, seed 42, potato, matched PV/load profiles; daily ET0 and precipitation vary by selected climate window"
+}

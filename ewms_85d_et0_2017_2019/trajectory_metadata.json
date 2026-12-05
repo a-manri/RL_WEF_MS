@@ -1,0 +1,10 @@
+{
+  "sample_interval_minutes": 10,
+  "rows_per_controller": 12241,
+  "row_alignment": "Row 0 is the initial state. Each later row contains the microgrid state after the interval, with that interval's disturbances and commanded/executed actions aligned to it.",
+  "soil_moisture": "Recorded at the start of each 10-minute interval. Soil and crop dynamics update daily, so soil values repeat within each day; columns are ordered top-to-bottom.",
+  "daily_fields": "Daily ET0, precipitation, water requirement, actual/potential crop ET, and days since plantation are repeated across that day's 144 intervals.",
+  "constraint_curtailment_fields": "Per-interval drawdown_pump_reduction_lps and tank_water_limited_irrigation_lps record commanded flow curtailed by the 1 m drawdown limit and tank water availability; matching volume columns use each 10-minute interval.",
+  "energy_accounting": "grid_import_kw and grid_import_kwh are the bus-side deficit after PV, domestic load, pump load, and actual battery dispatch; grid imports are unlimited. energy_residual_kwh remains a separate battery-manager proxy.",
+  "initial_row_action_fields": "NaN"
+}

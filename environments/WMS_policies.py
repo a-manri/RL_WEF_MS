@@ -200,21 +200,46 @@ class MPCIrrigationPolicy(IrrigationPolicy):
         super().__init__(n_crops, year)
 
         self.horizon = horizon
-        self.weather_data = pd.read_csv("environments/Data/WMS/extracted_data.csv")
+        self.weather_data = (
+            pd.read_csv("environments/Data/WMS/extracted_data.csv")
+            .loc[lambda data: (data["year"] == year) & (data["doy"] <= 365)]
+            .set_index("doy")
+        )
         self.previous_solution:np.ndarray = np.zeros(self.horizon)
         self.model:Cultivates = model
         self.et_model: Forecaster = Forecaster(load_model("predictive_models/et_model.pt"))
         self.reward_weights = reward_weights
-        self.first_index:int = None
-        self.days_count:int = 0
+
+    def _weather_window(
+        self,
+        doy: int,
+    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        historical_doys = [
+            ((doy - self.horizon + offset - 1) % 365) + 1
+            for offset in range(self.horizon)
+        ]
+        forecast_doys = [
+            ((doy + offset - 1) % 365) + 1
+            for offset in range(self.horizon)
+        ]
+        try:
+            et_regressors = self.weather_data.loc[
+                historical_doys, "ET_0"
+            ].to_numpy(dtype=float)
+            precipitation = self.weather_data.loc[
+                forecast_doys, "precipitation"
+            ].to_numpy(dtype=float)
+        except KeyError as error:
+            raise ValueError(
+                f"Climate data for year {self.year} does not cover the "
+                f"{self.horizon}-day MPC window at day {doy}."
+            ) from error
+        return et_regressors, precipitation, forecast_doys
     
     def get_action(self, obs: dict[str, np.ndarray[np.floating, int]], 
                    disturbances: np.ndarray[np.floating, int], 
                    doy:int) -> np.ndarray[np.floating, int]:
-        
-        if self.first_index is None:
-            self.first_index = int(self.weather_data.loc[(self.weather_data["year"] == self.year) & (self.weather_data["doy"] == doy)].index.values[0])
-        timestamp = self.first_index + self.days_count
+
         self.model.set_state(obs, int(obs["potato"][-1]))
         # Set-up hyperparameters
         init_position_ = np.concatenate((self.previous_solution[1:], np.zeros(1)))
@@ -226,17 +251,16 @@ class MPCIrrigationPolicy(IrrigationPolicy):
         min_bound = np.zeros(self.horizon) 
         bounds = (min_bound, max_bound)
         pred_disturbances = []
-        et_regresors = self.weather_data.iloc[timestamp-self.horizon:timestamp]["ET_0"].values
-        et_predictions = self.et_model.predict(et_regresors, n_steps=self.horizon)
+        et_regressors, precipitation_preds, forecast_doys = self._weather_window(doy)
+        et_predictions = self.et_model.predict(et_regressors, n_steps=self.horizon)
         
-        precipitation_preds = self.weather_data.iloc[timestamp:timestamp+self.horizon]["precipitation"].values
         precipitation_preds[0:5] = np.abs(np.random.normal(precipitation_preds[0:5], 0.1*precipitation_preds[0:5]))
         precipitation_preds[5:] = np.abs(np.random.normal(precipitation_preds[5:], 0.2*precipitation_preds[5:]))
         precipitation_preds = np.abs(precipitation_preds)
         for j in range(self.horizon):
             weather_dict = {"ET_0":et_predictions[j],
                             "precipitation": precipitation_preds[j],
-                            "doy": self.weather_data.iloc[timestamp+j]["doy"]} 
+                            "doy": forecast_doys[j]}
             pred_disturbances.append(weather_dict)
 
         # Call instance of PSO
@@ -250,7 +274,6 @@ class MPCIrrigationPolicy(IrrigationPolicy):
         # Perform optimization
         cost, action = optimizer.optimize(cost_fun, iters=20, n_processes=None)
         self.previous_solution = action
-        self.days_count += 1
         return action  # [m]
     
     def cost_function(self, obs: dict[str, np.ndarray], actions: np.ndarray, pred_disturbances: List[dict],

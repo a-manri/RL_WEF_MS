@@ -61,8 +61,22 @@ class EnergyWaterMG:
         # drawdown relevant variables
         self.prev_Qps: np.ndarray[np.float32] = np.zeros(n_crops)
         self.prev_Qirrs: np.ndarray[np.float32] = np.zeros(n_crops)
-        self.dQs: list[np.ndarray] = [np.array([0])] * n_crops
+        self.dQs: list[np.ndarray] = [np.array([], dtype=float) for _ in range(n_crops)]
+        drawdown_argument = (
+            self.well_radius**2
+            * self.aquifer_storage
+            / (4 * self.aquifer_transmissivity * dt)
+        )
+        # The newest Theis response is linear in this interval's pump-flow change.
+        self._drawdown_flow_sensitivity = float(
+            exp1(drawdown_argument)
+            / (4 * np.pi * self.aquifer_transmissivity * 1000)
+        )
+        self.drawdown_pump_reduction_lps = np.zeros(n_crops, dtype=float)
+        self.water_limited_irrigation_lps = np.zeros(n_crops, dtype=float)
         self.e_residual: float = 0.0  # residual energy [kWh]
+        self.grid_import_kw: float = 0.0
+        self.grid_import_kwh: float = 0.0
 
         # 10-minutes counter
         self.k: int = 0
@@ -81,44 +95,85 @@ class EnergyWaterMG:
 
 
         # unpacking the actions
-        if isinstance(actions, np.ndarray):
-            q_ps = np.clip(actions[:self.n_crops], 0, self.maximum_pump_flow_ls)  # [l/s]
-            q_irrs = np.clip(actions[self.n_crops:], 0, self.maximum_irrigation_flow_ls)  # [l/s]
-
-        else:
-            q_ps = actions[:self.n_crops]  # [l/s]
-            q_irrs = actions[self.n_crops:] # [l/s]
+        q_ps = np.clip(
+            np.asarray(actions[:self.n_crops], dtype=float),
+            0,
+            self.maximum_pump_flow_ls,
+        )
+        q_irrs = np.clip(
+            np.asarray(actions[self.n_crops:], dtype=float),
+            0,
+            self.maximum_irrigation_flow_ls,
+        )
+        self.drawdown_pump_reduction_lps.fill(0.0)
+        self.water_limited_irrigation_lps.fill(0.0)
 
         # loop over the crops
         for idx, v_tank in enumerate(self.v_tanks):
 
-            if abs(self.drawdowns[idx]) > 1.0:  # If the drawdown is too high, we cannot extract water
-                q_ps[idx] = 0.0
-
-            if self.v_tanks[idx] <= self.v_tanks_min[idx]:  # If the tank is empty, there is no irrigation
-                q_irrs[idx] = 0.0
-
             if self.v_tanks[idx] + q_ps[idx]*600/1000 > self.v_tanks_max[idx]:  # If the tank is full, there is no pumping
                 q_ps[idx] = (self.v_tanks_max[idx] - self.v_tanks[idx])*1000/600
 
+            pump_flow_before_drawdown_limit = q_ps[idx]
+            if abs(self.drawdowns[idx]) > 1.0:
+                q_ps[idx] = 0.0
+                drawdown_after_step = drawdown(
+                    self.k + 1,
+                    np.append(
+                        self.dQs[idx],
+                        q_ps[idx] - self.prev_Qps[idx],
+                    )
+                    / 1e3,
+                    transmissivity=self.aquifer_transmissivity,
+                    storage=self.aquifer_storage,
+                    radius=self.well_radius,
+                )
+            else:
+                candidate_dQs = np.append(
+                    self.dQs[idx],
+                    q_ps[idx] - self.prev_Qps[idx],
+                )
+                drawdown_after_step = drawdown(
+                    self.k + 1,
+                    candidate_dQs / 1e3,
+                    transmissivity=self.aquifer_transmissivity,
+                    storage=self.aquifer_storage,
+                    radius=self.well_radius,
+                )
+                if drawdown_after_step > 1.0:
+                    reduction = (
+                        drawdown_after_step - (1.0 - 1e-9)
+                    ) / self._drawdown_flow_sensitivity
+                    q_ps[idx] = max(0.0, q_ps[idx] - reduction)
+                    drawdown_after_step -= (
+                        pump_flow_before_drawdown_limit - q_ps[idx]
+                    ) * self._drawdown_flow_sensitivity
+
+            self.drawdown_pump_reduction_lps[idx] = max(
+                pump_flow_before_drawdown_limit - q_ps[idx],
+                0.0,
+            )
+
+            available_water = max(
+                v_tank - self.v_tanks_min[idx] + q_ps[idx] * 600 / 1000,
+                0.0,
+            )
+            requested_irrigation_flow = q_irrs[idx]
+            q_irrs[idx] = min(
+                q_irrs[idx],
+                available_water * 1000 / 600,
+            )
+            self.water_limited_irrigation_lps[idx] = max(
+                requested_irrigation_flow - q_irrs[idx],
+                0.0,
+            )
+
             self.v_tanks[idx] = np.clip(v_tank + (q_ps[idx] - q_irrs[idx]) * 600 / 1000, self.v_tanks_min[idx],
                                         self.v_tanks_max[idx])
-            
-            # volume_to_extract = q_irrs[idx]*600/1000
-            # volume_available = np.max([self.v_tanks[idx] - self.v_tanks_min[idx], 0])
 
-            # if volume_to_extract > volume_available:
-            #     q_irrs[idx] = volume_available*1000/600
-            
             self.v_irrs[idx] = np.clip(self.v_irrs[idx] + q_irrs[idx] * 600 / 1000, 0, np.inf)
-            self.drawdowns[idx] = drawdown(
-                self.k + 1,
-                self.dQs[idx] / 1e3,
-                transmissivity=self.aquifer_transmissivity,
-                storage=self.aquifer_storage,
-                radius=self.well_radius,
-            )
             self.dQs[idx] = np.append(self.dQs[idx], q_ps[idx] - self.prev_Qps[idx])
+            self.drawdowns[idx] = drawdown_after_step
             self.prev_Qps[idx] = q_ps[idx]
             self.prev_Qirrs[idx] = q_irrs[idx]
 
@@ -134,6 +189,11 @@ class EnergyWaterMG:
             charging_efficiency=self.charging_efficiency,
             discharging_efficiency=self.discharging_efficiency,
         )
+        self.grid_import_kw = max(
+            float(disturbances[1] + np.sum(self.p_pumps) + p_bat - disturbances[0]),
+            0.0,
+        )
+        self.grid_import_kwh = self.grid_import_kw * (dt / 3600)
         delta_SoE = (
             np.max([p_bat, 0]) * self.charging_efficiency * (dt / 3600)
             + np.min([p_bat, 0]) / self.discharging_efficiency * (dt / 3600)
@@ -160,9 +220,20 @@ class EnergyWaterMG:
         self.soe = observation[4*self.n_crops]
         self.k = int(observation[6*self.n_crops])
         if dQs is not None:
-            self.dQs = dQs
+            self.dQs = [np.asarray(changes, dtype=float) for changes in dQs]
         else:
-            self.dQs = [np.array([0])] * self.n_crops
+            self.dQs = [
+                np.zeros(self.k, dtype=float) for _ in range(self.n_crops)
+            ]
+        self.prev_Qps = np.array(
+            [np.sum(changes) for changes in self.dQs],
+            dtype=float,
+        )
+        self.prev_Qirrs = np.zeros(self.n_crops, dtype=float)
+        self.drawdown_pump_reduction_lps.fill(0.0)
+        self.water_limited_irrigation_lps.fill(0.0)
+        self.grid_import_kw = 0.0
+        self.grid_import_kwh = 0.0
 
     def start(self) -> np.ndarray[np.float32, int]:
         """ Start the model in a certain day of year
@@ -173,10 +244,14 @@ class EnergyWaterMG:
         self.drawdowns = np.zeros(self.n_crops)
         self.soe = self.initial_soc_kwh
         self.p_pumps = np.zeros(self.n_crops)
+        self.grid_import_kw = 0.0
+        self.grid_import_kwh = 0.0
         self.prev_Qps = np.zeros(self.n_crops)
         self.prev_Qirrs = np.zeros(self.n_crops)
         self.e_residual = 0.0
-        self.dQs = [np.array([0])] * self.n_crops
+        self.dQs = [np.array([], dtype=float) for _ in range(self.n_crops)]
+        self.drawdown_pump_reduction_lps.fill(0.0)
+        self.water_limited_irrigation_lps.fill(0.0)
         return self.get_observation()
 
     def get_state(self) -> tuple[

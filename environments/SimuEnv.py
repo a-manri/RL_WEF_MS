@@ -123,6 +123,14 @@ class SimuEnv:
     def start(self, doy: int):
         self.year = self.init_year
         self.daily_weather_data = self.global_weather_data[self.global_weather_data["year"] == self.year].copy()
+        if self.daily_weather_data.empty:
+            raise ValueError(f"No daily climate data is available for year {self.year}.")
+        if not 1 <= doy <= 365:
+            raise ValueError("The ET0 start day must be between 1 and 365.")
+        if not self.daily_weather_data["doy"].eq(doy).any():
+            raise ValueError(
+                f"No daily climate data is available for year {self.year}, day {doy}."
+            )
         self.doy = doy
         self.days_since_started = 1
         return self.days_since_started
@@ -152,11 +160,20 @@ class SimuEnv:
             cultivate_obs = self.cultivate_env.get_obs()
         cultivate_obs_hist[0, :] = copy.deepcopy(cultivate_obs["potato"])    
         initial_soil_moisture = self.cultivate_env.crops[0].soil.get_thetas().copy()
+        soil_moisture_10min = np.zeros(
+            (total_days * 144, len(initial_soil_moisture)),
+            dtype=np.float32,
+        )
         
         mg_observations = np.zeros((total_days * 144 + 1, 7), dtype=np.float32)  
         mg_dis_hist = np.zeros((total_days * 144, 2), dtype=np.float32)
         mg_actions = np.zeros((total_days * 144, 2))
         mg_executed_actions = np.zeros((total_days * 144, 2))
+        mg_drawdown_pump_reduction_lps = np.zeros(total_days * 144)
+        mg_water_limited_irrigation_lps = np.zeros(total_days * 144)
+        mg_grid_import_kw = np.zeros(total_days * 144)
+        mg_grid_import_kwh = np.zeros(total_days * 144)
+        precipitation_hist = np.zeros(total_days, dtype=np.float32)
         
         mg_obs = self.microgrid_env.start()
         mg_observations[0, :] = mg_obs
@@ -169,12 +186,16 @@ class SimuEnv:
             
             v_reqs = mm_reqs*self.surface_area  # water requirement [m3]
             et0_hist[day] = weather_data["ET0"]
+            precipitation_hist[day] = weather_data["precipitation"]
             
             self.update_10_min_weather()
 
             for i in range(144):
                 prev_mg_obs = copy.deepcopy(mg_obs)
                 disturbances = self.get_disturbances(self.doy, i)
+                soil_moisture_10min[day * 144 + i, :] = (
+                    self.cultivate_env.crops[0].soil.get_thetas()
+                )
                 
                 mg_action = self.ems_policy.get_action(v_reqs, mg_obs, disturbances)
                 mg_obs = self.microgrid_env.next_step(mg_action, disturbances)
@@ -187,6 +208,18 @@ class SimuEnv:
                         self.microgrid_env.prev_Qps,
                         self.microgrid_env.prev_Qirrs,
                     )
+                )
+                mg_drawdown_pump_reduction_lps[day * 144 + i] = (
+                    self.microgrid_env.drawdown_pump_reduction_lps[0]
+                )
+                mg_water_limited_irrigation_lps[day * 144 + i] = (
+                    self.microgrid_env.water_limited_irrigation_lps[0]
+                )
+                mg_grid_import_kw[day * 144 + i] = (
+                    self.microgrid_env.grid_import_kw
+                )
+                mg_grid_import_kwh[day * 144 + i] = (
+                    self.microgrid_env.grid_import_kwh
                 )
 
                 print(f"Day {day+1}, 10-min interval {i+1}/144 completed.", end="\r")
@@ -210,12 +243,17 @@ class SimuEnv:
 
         end_of_day_samples = np.array(end_of_day_samples)
         self.soil_data = self.cultivate_env.crops[0].soil.get_hist_data()
+        self.soil_data["soil_moisture_10min"] = soil_moisture_10min
         # self.crop_data = [crop.ge for crop in self.cultivate_env.crops]
         self.mg_data = {
                         "mg_obs": mg_observations, 
                         "mg_dis": mg_dis_hist,
                         "mg_actions": mg_actions,
                         "mg_executed_actions": mg_executed_actions,
+                        "mg_drawdown_pump_reduction_lps": mg_drawdown_pump_reduction_lps,
+                        "mg_water_limited_irrigation_lps": mg_water_limited_irrigation_lps,
+                        "mg_grid_import_kw": mg_grid_import_kw,
+                        "mg_grid_import_kwh": mg_grid_import_kwh,
                         "end_of_day_samples": end_of_day_samples
                         }
         
@@ -223,6 +261,7 @@ class SimuEnv:
                           "v_reqs": v_reqs_hist,
                           "v_irrs": v_irrs_hist,
                           "ET0": et0_hist,
+                          "precipitation_mm": precipitation_hist,
                           "initial_soil_moisture": initial_soil_moisture,
                           "actual_crop_et_mm": actual_crop_et_hist,
                           "potential_crop_et_mm": potential_crop_et_hist,
